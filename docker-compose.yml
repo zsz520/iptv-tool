@@ -1,6 +1,6 @@
 services:
   php-epg:
-    image: taksss/php-epg:latest
+    image: zsz520/php-epg:latest
     container_name: php-epg
     # 数据目录映射
     volumes:
@@ -11,7 +11,7 @@ services:
     depends_on:
       - mysql
       - phpmyadmin
-    restart: unless-stopped 
+    restart: unless-stopped
 
   mysql:
     image: mysql:8.0
@@ -23,7 +23,7 @@ services:
       MYSQL_DATABASE: phpepg
       MYSQL_USER: phpepg
       MYSQL_PASSWORD: phpepg
-    restart: unless-stopped 
+    restart: unless-stopped
 
   phpmyadmin:
     image: phpmyadmin/phpmyadmin:latest
@@ -35,4 +35,4 @@ services:
       PMA_PORT: 3306
     depends_on:
       - mysql
-    restart: unless-stopped 
+    restart: unless-stopped

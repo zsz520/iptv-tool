@@ -256,6 +256,16 @@ function t2sBatch($channels) {
     return explode("\x1E", t2s($joined));
 }
 
+// 判断自定义台标反向模糊匹配时，是否只是在频道名末尾追加了清晰度或版本后缀
+function isIconVariantSuffix($suffix) {
+    $normalizedSuffix = preg_replace('/[\s\-_+()（）]+/u', '', $suffix);
+    if ($normalizedSuffix === null || $normalizedSuffix === '') {
+        return false;
+    }
+
+    return preg_match('/^(?:(?:超高清|高清|超清|标清|原画|蓝光|4K|8K|UHD|FHD|HD|SD|HDR|HEVC|H\.?265|H\.?264|频道|版|TV|\d+))*$/iu', $normalizedSuffix) === 1;
+}
+
 // 台标匹配
 function iconUrlMatch($channels, $getDefault = true) {
     global $Config, $iconListDefault, $iconListMerged, $serverUrl;
@@ -291,11 +301,25 @@ function iconUrlMatch($channels, $getDefault = true) {
         // 反向模糊匹配（列表中的频道名包含在原始频道名中）
         if (!$iconUrl) {
             foreach ($iconListMerged as $channelName => $icon) {
-                if (stripos($originalChannel, $channelName) !== false) {
-                    if ($bestMatch === null || mb_strlen($channelName) > mb_strlen($bestMatch)) {
-                        $bestMatch = $channelName;
-                        $iconUrl = $icon;
+                if (stripos($originalChannel, $channelName) === false) {
+                    continue;
+                }
+
+                // 默认台标允许任意反向模糊匹配；自定义台标仅允许“频道名 + 清晰度/版本后缀”，
+                // 避免 XX新闻综合 被通用别名“新闻综合”截获
+                if (!isset($iconListDefault[$channelName])) {
+                    if (stripos($originalChannel, $channelName) !== 0) {
+                        continue;
                     }
+                    $suffix = mb_substr($originalChannel, mb_strlen($channelName));
+                    if (!isIconVariantSuffix($suffix)) {
+                        continue;
+                    }
+                }
+
+                if ($bestMatch === null || mb_strlen($channelName) > mb_strlen($bestMatch)) {
+                    $bestMatch = $channelName;
+                    $iconUrl = $icon;
                 }
             }
         }

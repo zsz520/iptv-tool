@@ -7,12 +7,12 @@
 # 包含菜单交互界面和常用操作的快捷执行。
 #
 # 作者: Tak
-# GitHub: https://github.com/taksssss/iptv-tool
+# GitHub: https://github.com/zsz520/iptv-tool
 #
 
 CONTAINER_NAME="php-epg"
-IMAGE_NAME="taksss/php-epg:latest"
-TENCENT_IMAGE="ccr.ccs.tencentyun.com/taksss/php-epg:latest"
+IMAGE_NAME="zsz520/php-epg:latest"
+MIRROR_IMAGE="ghcr.io/zsz520/php-epg:latest"
 DATA_DIR="$HOME/epg"
 UPDATE_CONTAINER="php-epg-update"
 
@@ -60,7 +60,7 @@ show_main_menu() {
     echo -e "${CYAN}================================================${RESET}"
     echo -e "                   ${BOLD}${GREEN}IPTV工具箱${RESET}"
     echo -e "${CYAN}================================================${RESET}"
-    echo -e "${BOLD}${YELLOW}项目地址：${RESET}${GREEN}https://github.com/taksssss/iptv-tool${RESET}"
+    echo -e "${BOLD}${YELLOW}项目地址：${RESET}${GREEN}https://github.com/zsz520/iptv-tool${RESET}"
     echo -e "${CYAN}================================================${RESET}"
     echo -e " ${GREEN}1)${RESET} 安装部署"
     echo -e " ${GREEN}2)${RESET} 管理容器"
@@ -124,11 +124,11 @@ choose_image() {
     echo ""
     echo "请选择镜像源:"
     echo "1) Docker Hub (默认)"
-    echo "2) 腾讯云镜像"
+    echo "2) GitHub Container Registry (GHCR)"
     read -p "请输入 (1-2): " img_choice
      
     if [ "$img_choice" = "2" ]; then
-        IMAGE_NAME=$TENCENT_IMAGE
+        IMAGE_NAME=$MIRROR_IMAGE
     fi
 }
 

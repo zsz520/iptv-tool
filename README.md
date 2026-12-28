@@ -16,6 +16,19 @@
 
 IPTV 工具箱， `Docker` 部署，支持 **EPG 管理**、**直播源管理**、**台标管理**，兼容 **DIYP/百川**、 **超级直播**以及 **xmltv** 格式。
 
+> [!NOTE]
+> 这是 `zsz520` 的个人分支，已修复 `XX新闻综合` 误匹配到通用 `新闻综合` 台标的问题，并保持与原版相同的数据目录、接口和环境变量，可直接替换镜像升级。
+>
+> - Docker Hub：`zsz520/php-epg:latest`
+> - GitHub Container Registry：`ghcr.io/zsz520/php-epg:latest`
+>
+> 从原版升级时无需迁移数据，只需把 Compose 中的 `image: taksss/php-epg:latest` 改为 `image: zsz520/php-epg:latest`，数据目录仍挂载 `/htdocs/data`，然后执行：
+>
+> ```bash
+> docker compose pull php-epg
+> docker compose up -d php-epg
+> ```
+
 > [!TIP]
 > ⚠️ 使用前请仔细阅读「管理页面」底部的[「使用说明」](/epg/assets/html/readme.md)
 > 
@@ -85,15 +98,7 @@ IPTV 工具箱， `Docker` 部署，支持 **EPG 管理**、**直播源管理**�
 ## 🚀 部署步骤
 ### 部署/管理脚本（推荐）
 ```bash
-bash <(curl -Ls https://raw.githubusercontent.com/taksssss/iptv-tool/master/install.sh)
-```
-或者
-```bash
-bash <(curl -Ls https://gitee.com/taksssss/iptv-tool/raw/main/install.sh)
-```
-或者
-```bash
-bash <(curl -Ls https://gcore.jsdelivr.net/gh/taksssss/iptv-tool@master/install.sh)
+bash <(curl -Ls https://raw.githubusercontent.com/zsz520/iptv-tool/main/install.sh)
 ```
 
 ### 手动部署
@@ -104,14 +109,14 @@ docker run -d --name php-epg \
   -e PHP_MEMORY_LIMIT=512M \
   -e ENABLE_FFMPEG=false \
   --restart unless-stopped \
-  taksss/php-epg:latest
+  zsz520/php-epg:latest
 ```
 
 > `$HOME/epg`：默认数据目录，根据需要自行修改  
 > `5678`：默认端口，根据需要自行修改（注意端口占用）  
 > `-e PHP_MEMORY_LIMIT=512M`：PHP 内存限制，默认 `512M`  
 > `-e ENABLE_FFMPEG=true`：启用 ffmpeg 组件  
-> 无法正常拉取镜像的，可将 `taksss/php-epg:latest` 替换为 `ccr.ccs.tencentyun.com/taksss/php-epg:latest`
+> 无法正常拉取 Docker Hub 镜像的，可将 `zsz520/php-epg:latest` 替换为 `ghcr.io/zsz520/php-epg:latest`
 
 > **HTTPS 相关：**  
 > `-p 5679:443`：映射 HTTPS 端口  
