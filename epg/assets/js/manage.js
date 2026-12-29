@@ -1,3 +1,18 @@
+// ===== 安全辅助：HTML 转义 =====
+// 所有来自服务端 / 外部数据源（访问日志 UA/URL、频道名、EPG 来源、IP 归属地等）的动态拼接
+// 都必须经过 esc()，避免存储型 XSS；内联事件参数使用 jsStr() 生成可安全放入 HTML 属性的 JS 字符串字面量。
+function esc(value) {
+    return String(value == null ? '' : value)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+function jsStr(value) {
+    return esc(JSON.stringify(String(value == null ? '' : value)));
+}
+
 // 页面加载时预加载数据，减少等待时间
 document.addEventListener('DOMContentLoaded', function() {
     // 新用户弹出使用说明
@@ -391,9 +406,16 @@ function showDonationImage() {
 
 // 更新 EPG 内容
 function updateEpgContent(epgData) {
-    document.getElementById('epgTitle').innerHTML = epgData.channel;
-    document.getElementById('epgSource').innerHTML = `来源：<a href="${epgData.source}" target="_blank" style="word-break: break-all;">${epgData.source}</a>`;
-    document.getElementById('epgDate').innerHTML = epgData.date;
+    document.getElementById('epgTitle').textContent = epgData.channel || '';
+    // 来源地址可能来自外部 XMLTV，先校验协议再转义输出，避免 javascript: 等注入
+    const epgSource = String(epgData.source || '');
+    const epgSourceEl = document.getElementById('epgSource');
+    if (/^https?:\/\//i.test(epgSource)) {
+        epgSourceEl.innerHTML = `来源：<a href="${esc(epgSource)}" target="_blank" rel="noopener noreferrer" style="word-break: break-all;">${esc(epgSource)}</a>`;
+    } else {
+        epgSourceEl.textContent = '来源：' + epgSource;
+    }
+    document.getElementById('epgDate').textContent = epgData.date || '';
     var epgContent = document.getElementById("epgContent");
     epgContent.value = epgData.epg;
     epgContent.scrollTop = 0;
@@ -672,12 +694,13 @@ function showAccessLogModal() {
 function formatLogLine(text) {
     const ipRegex = /\[(\d{1,3}(?:\.\d{1,3}){3})\]/g;
 
-    // 替换 IP 为可点击链接
+    // 访问日志包含客户端可控的 URL / UA，先整体做 HTML 转义，再把 [IP] 替换为可点击链接
+    const safeText = esc(text);
     const bracketCount = (text.match(/\[/g) || []).length;
-    let result = text;
+    let result = safeText;
     if (bracketCount <= 3) {
-        result = text.replace(ipRegex, (match, ip) => {
-            return `[<a href="#" onclick="queryIpLocation('${ip}', true); return false;">${ip}</a>]`;
+        result = safeText.replace(ipRegex, (match, ip) => {
+            return `[<a href="#" onclick="queryIpLocation(${jsStr(ip)}, true); return false;">${ip}</a>]`;
         });
     }
 
@@ -780,7 +803,7 @@ function renderTableHeader(dates) {
         <tr>
             <th onclick="sortByColumn('ip')">IP地址${arrow('ip')}</th>
             <th>归属地</th>
-            ${dates.map(date => `<th onclick="sortByColumn('${date}')">${date.slice(5)}${arrow(date)}</th>`).join('')}
+            ${dates.map(date => `<th onclick="sortByColumn(${jsStr(date)})">${esc(date.slice(5))}${arrow(date)}</th>`).join('')}
             <th onclick="sortByColumn('deny')">拒绝${arrow('deny')}</th>
             <th onclick="sortByColumn('total')">总计${arrow('total')}</th>
             <th>操作</th>
@@ -789,20 +812,21 @@ function renderTableHeader(dates) {
 }
 
 function renderTableRow({ ip, counts, total, deny }) {
-    const countCells = counts.map(c => `<td>${c}</td>`).join('');
+    const safeIp = esc(ip);
+    const countCells = counts.map(c => `<td>${Number(c) || 0}</td>`).join('');
     const locationCell = ipLocationCache[ip]
-        ? `<span>${ipLocationCache[ip]}</span>`
-        : `<a href="#" onclick="queryIpLocation('${ip}'); return false;">点击查询</a>`;
+        ? `<span>${esc(ipLocationCache[ip])}</span>`
+        : `<a href="#" onclick="queryIpLocation(${jsStr(ip)}); return false;">点击查询</a>`;
     return `
         <tr>
-            <td><a href="#" onclick="filterLogByIp('${ip}'); return false;">${ip}</a></td>
-            <td id="loc-${ip}">${locationCell}</td>
+            <td><a href="#" onclick="filterLogByIp(${jsStr(ip)}); return false;">${safeIp}</a></td>
+            <td id="loc-${safeIp}">${locationCell}</td>
             ${countCells}
-            <td>${deny}</td>
-            <td>${total}</td>
+            <td>${Number(deny) || 0}</td>
+            <td>${Number(total) || 0}</td>
             <td>
-                <button onclick="addIp('${ip}','black')" style="width: 30px; padding: 1px;">黑</button>
-                <button onclick="addIp('${ip}','white')" style="width: 30px; padding: 1px;">白</button>
+                <button onclick="addIp(${jsStr(ip)},'black')" style="width: 30px; padding: 1px;">黑</button>
+                <button onclick="addIp(${jsStr(ip)},'white')" style="width: 30px; padding: 1px;">白</button>
             </td>
         </tr>
     `;
@@ -812,7 +836,7 @@ function queryIpLocation(ip, showModal = false) {
     const cell = document.getElementById(`loc-${ip}`);
 
     if (cell) cell.textContent = "查询中...";
-    if (showModal) showMessageModal(`正在查询 ${ip} 的归属地，请稍候...`);
+    if (showModal) showMessageModal(`正在查询 ${esc(ip)} 的归属地，请稍候...`);
 
     // 使用 JSONP 查询（仅限 IPv4 格式）
     if (!/^(\d{1,3}\.){3}\d{1,3}$/.test(ip)) return;
@@ -833,12 +857,14 @@ function queryIpLocation(ip, showModal = false) {
 
         if (cell) cell.textContent = location;
         if (showModal) {
-            showMessageModal(`${ip} 的归属地：${location}`);
+            showMessageModal(`${esc(ip)} 的归属地：${esc(location)}`);
         
             const pre = document.getElementById('accessLogPre');
             if (pre) {
-                const pattern = new RegExp(`\\[<a[^>]*>${ip}<\\/a>\\]`, 'g');
-                pre.innerHTML = pre.innerHTML.replace(pattern, `[${ip}] [${location}]`);
+                const ipPattern = ip.replace(/\./g, '\\.');
+                const pattern = new RegExp(`\\[<a[^>]*>${ipPattern}<\\/a>\\]`, 'g');
+                // 使用函数替换并转义归属地，避免 $& 等替换模式与 HTML 注入
+                pre.innerHTML = pre.innerHTML.replace(pattern, () => `[${esc(ip)}] [${esc(location)}]`);
             }
         }
 
@@ -865,14 +891,14 @@ function filterLogByIp(ip) {
             
             let content = '';
             if (data.logs && data.logs.length > 0) {
-                content = data.logs.map(log => log.text).join('<br>');
+                content = data.logs.map(log => esc(log.text)).join('<br>');
             } else {
-                content = `无记录：${ip}`;
+                content = `无记录：${esc(ip)}`;
             }
 
-            const locationInfo = data.location ? ` (${data.location})` : '';
+            const locationInfo = data.location ? ` (${esc(data.location)})` : '';
             showMessageModal(`
-                <div style="text-align:left; margin-bottom:10px;">IP: ${ip}${locationInfo} - 共 ${data.count} 条记录</div>
+                <div style="text-align:left; margin-bottom:10px;">IP: ${esc(ip)}${locationInfo} - 共 ${Number(data.count) || 0} 条记录</div>
                 <div id="filteredLog" style="width:1000px; height:504px; overflow:auto; font-family:monospace; white-space:pre;">${content}</div>
             `);
             const d = document.getElementById("filteredLog");
@@ -1042,8 +1068,8 @@ function updateChannelBindEPGList(channelBindEPGData) {
     allChannelBindEPG.forEach(channelbindepg => {
         var row = document.createElement('tr');
         row.innerHTML = `
-            <td>${String(channelbindepg.epg_src)}</td>
-            <td contenteditable="true">${channelbindepg.channels}</td>
+            <td>${esc(channelbindepg.epg_src)}</td>
+            <td contenteditable="true">${esc(channelbindepg.channels)}</td>
         `;
 
         row.querySelector('td[contenteditable]').addEventListener('input', function() {
@@ -1073,10 +1099,10 @@ function updateChannelMatchList(channelMatchdata) {
         const matchType = type === '精确匹配' ? '' : type;
         const row = document.createElement("tr");
         row.innerHTML = `
-            <td>${ori_channel}</td>
-            <td>${clean_channel}</td>
-            <td>${match || ''}</td>
-            <td>${matchType}</td>
+            <td>${esc(ori_channel)}</td>
+            <td>${esc(clean_channel)}</td>
+            <td>${esc(match || '')}</td>
+            <td>${esc(matchType)}</td>
         `;
         channelMatchTableBody.appendChild(row);
     });
@@ -1130,7 +1156,7 @@ function displayPage(data, page) {
         row.innerHTML = `
             <td>${globalIndex}</td>
             ${columns.map((col, columnIndex) => {
-                let cellContent = String(item[col] || '').replace(/&/g, "&amp;");
+                let cellContent = esc(item[col] || '');
                 let cellClass = '';
                 
                 // 处理 disable 和 modified 列
@@ -1662,7 +1688,7 @@ function deleteSource() {
     document.getElementById('messageModalMessage').innerHTML = `
         <div style="width: 300px; text-align: center;">
             <h3>确认删除</h3>
-            <p>确定删除配置 "${configName}"？此操作不可恢复。</p>
+            <p>确定删除配置 "${esc(configName)}"？此操作不可恢复。</p>
             <div class="button-container button-container-source-setting">
                 <button id="confirmBtn">确认</button>
                 <button id="cancelBtn">取消</button>
@@ -1944,8 +1970,8 @@ function filterChannels(type) {
     function createEditableRow(item, itemIndex, insertAfterRow = null) {
         const row = document.createElement('tr');
         row.innerHTML = `
-            <td name="channel" contenteditable="true" onclick="this.innerText='';"><span style="color: #aaa;">创建自定义频道</span>${item.channel || ''}</td>
-            <td name="icon" contenteditable="true">${item.icon || ''}</td>
+            <td name="channel" contenteditable="true" onclick="this.innerText='';"><span style="color: #aaa;">创建自定义频道</span>${esc(item.channel || '')}</td>
+            <td name="icon" contenteditable="true">${esc(item.icon || '')}</td>
             <td></td>
             <td>
                 <input type="file" accept="image/png" style="display:none;" id="icon_new_${itemIndex}">
@@ -1989,18 +2015,18 @@ function filterChannels(type) {
             const row = document.createElement('tr');
             if (type === 'channel') {
                 row.innerHTML = `<td class="blue-span" 
-                                    onclick="showModal('epg', true, { channel: '${item.original}', date: '${new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Shanghai' })}' })">
-                                    ${item.original} </td>
-                                <td contenteditable="true">${String(item.mapped || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')}</td>`;
+                                    onclick="showModal('epg', true, { channel: ${jsStr(item.original)}, date: '${new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Shanghai' })}' })">
+                                    ${esc(item.original)} </td>
+                                <td contenteditable="true">${esc(item.mapped || '')}</td>`;
                 row.querySelector('td[contenteditable]').addEventListener('input', function() {
                     item.mapped = this.textContent.trim();
                     document.getElementById(tableId).dataset[dataAttr] = JSON.stringify(allData);
                 });
             } else if (type === 'icon' && searchText) {
                 row.innerHTML = `
-                    <td contenteditable="true">${item.channel}</td>
-                    <td contenteditable="true">${item.icon || ''}</td>
-                    <td>${item.icon ? `<a href="${item.icon}" target="_blank"><img loading="lazy" src="${item.icon}" style="max-width: 80px; max-height: 50px; background-color: #ccc;"></a>` : ''}</td>
+                    <td contenteditable="true">${esc(item.channel)}</td>
+                    <td contenteditable="true">${esc(item.icon || '')}</td>
+                    <td>${item.icon ? `<a href="${esc(item.icon)}" target="_blank"><img loading="lazy" src="${esc(item.icon)}" style="max-width: 80px; max-height: 50px; background-color: #ccc;"></a>` : ''}</td>
                     <td>
                         <input type="file" accept="image/png" style="display:none;" id="file_${index}">
                         <button onclick="document.getElementById('file_${index}').click()" style="font-size: 14px; width: 50px;">上传</button>
@@ -2034,9 +2060,10 @@ function handleIconFileUpload(event, item, row, allData) {
                     const iconUrl = data.iconUrl;
                     row.cells[1].innerText = iconUrl;
                     item.icon = iconUrl;
+                    const safeIconUrl = esc(iconUrl);
                     row.cells[2].innerHTML = `
-                        <a href="${iconUrl}?${new Date().getTime()}" target="_blank">
-                            <img loading="lazy" src="${iconUrl}?${new Date().getTime()}" style="max-width: 80px; max-height: 50px; background-color: #ccc;">
+                        <a href="${safeIconUrl}?${new Date().getTime()}" target="_blank">
+                            <img loading="lazy" src="${safeIconUrl}?${new Date().getTime()}" style="max-width: 80px; max-height: 50px; background-color: #ccc;">
                         </a>
                     `;
                     document.getElementById('iconTable').dataset.allIcons = JSON.stringify(allData);
@@ -2098,9 +2125,10 @@ function uploadAllIcons() {
                     const iconUrl = data.iconUrl;
                     const channelName = channelCell.innerText.trim();
                     iconCell.innerText = iconUrl;
+                    const safeTransIconUrl = esc(iconUrl);
                     previewCell.innerHTML = `
-                        <a href="${iconUrl}?${Date.now()}" target="_blank">
-                            <img loading="lazy" src="${iconUrl}?${Date.now()}" style="max-width: 80px; max-height: 50px; background-color: #ccc;">
+                        <a href="${safeTransIconUrl}?${Date.now()}" target="_blank">
+                            <img loading="lazy" src="${safeTransIconUrl}?${Date.now()}" style="max-width: 80px; max-height: 50px; background-color: #ccc;">
                         </a>
                     `;
 
@@ -2111,7 +2139,7 @@ function uploadAllIcons() {
                     uploadedIcons++;
                     progressDisplay.textContent = `已转存 ${uploadedIcons}/${totalIcons}`;
                 } else {
-                    previewCell.innerHTML = `上传失败: ${data.message}`;
+                    previewCell.innerHTML = `上传失败: ${esc(data.message)}`;
                 }
             })
             .catch(() => {
@@ -2355,7 +2383,7 @@ async function changeTokenUA(type) {
         document.getElementById('messageModalMessage').innerHTML = `
             <div class="modal-inner" style="width: 450px;">
                 <h3>修改 ${typeStr}</h3>
-                <textarea id="newTokenUA" style="min-height: 250px; margin-bottom: 15px;">${currentTokenUA}</textarea>
+                <textarea id="newTokenUA" style="min-height: 250px; margin-bottom: 15px;">${esc(currentTokenUA)}</textarea>
                 <button onclick="updateTokenUA('${type}')" style="margin-bottom: -10px;">确认</button>
             </div>
         `;
@@ -2437,7 +2465,7 @@ async function changeProxyUrl() {
             <div class="modal-inner" style="width: auto;">
                 <h3>代理地址</h3>
                 <div>示例：http://127.0.0.1:7890、socks5://user:pass@127.0.0.1:1080</div>
-                <input type="text" id="newProxyUrl" value="${currentProxyUrl}" style="margin-top: 20px; margin-bottom: 20px; width: 100%; box-sizing: border-box;"/>
+                <input type="text" id="newProxyUrl" value="${esc(currentProxyUrl)}" style="margin-top: 20px; margin-bottom: 20px; width: 100%; box-sizing: border-box;"/>
                 <div style="display: flex; justify-content: flex-end; gap: 10px; margin-bottom: -10px;">
                     <button id="testProxyBtn" onclick="testProxyConnection()">测试连接</button>
                     <button onclick="saveConfigField({ proxy_url: document.getElementById('newProxyUrl').value.trim() }, true)">确认</button>
@@ -2502,7 +2530,7 @@ async function changeNotifyInfo() {
                 <h3>Sendkey</h3>
                 <div>同时支持 <a href="https://sct.ftqq.com/r/15503" target="_blank">Server酱ᵀ</a>（免费5次/天）
 						与 <a href="https://sc3.ft07.com/" target="_blank">Server酱³</a>（公测不限次）</div>
-                <input type="text" id="newSCKey" value="${currentSCKey}" style="margin-top: 20px; margin-bottom: 20px;"/>
+                <input type="text" id="newSCKey" value="${esc(currentSCKey)}" style="margin-top: 20px; margin-bottom: 20px;"/>
                 <button onclick="saveConfigField({ serverchan_key: document.getElementById('newSCKey').value.trim() }, true)" style="margin-bottom: -10px;">确认</button>
             </div>
         `;
@@ -2536,7 +2564,7 @@ async function changeCheckSpeedFilterRules() {
                     正则表达式：以 regex: 开头（内置 IPv6 过滤规则）<br>
                     使用 <code>#</code> 开头可临时停用该行规则
                 </div>
-                <textarea id="newCheckSpeedFilterRules" style="min-height: 200px; margin-bottom: 15px;">${currentRules}</textarea>
+                <textarea id="newCheckSpeedFilterRules" style="min-height: 200px; margin-bottom: 15px;">${esc(currentRules)}</textarea>
                 <button onclick="updateCheckSpeedFilterRules()" style="margin-bottom: -10px;">确认</button>
             </div>
         `;

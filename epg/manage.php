@@ -13,20 +13,54 @@
 require_once 'public.php';
 initialDB();
 
+// 会话 Cookie 加固：HttpOnly + SameSite=Lax，HTTPS 下自动加 Secure
+$isHttps = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off');
+session_set_cookie_params([
+    'lifetime' => 0,
+    'path'     => '/',
+    'httponly' => true,
+    'secure'   => $isHttps,
+    'samesite' => 'Lax',
+]);
 session_start();
 
-// 首次进入界面，检查 crond.php 是否运行正常
+// 跨站请求防护：所有 POST 请求及带查询参数的动作请求必须来自同源，防止 CSRF 触发改配置/删数据/写文件
+if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST' || !empty($_GET)) {
+    if (!isSameOriginRequest()) {
+        http_response_code(403);
+        header('Content-Type: application/json; charset=utf-8');
+        echo json_encode(['success' => false, 'message' => '跨站请求被拒绝']);
+        exit;
+    }
+}
+
+// 首次进入界面，检查 crond.php 是否运行正常（读取 PID 文件判断存活，不再依赖 ps/grep）
 if ($Config['interval_time'] !== 0 && $_SERVER['REQUEST_METHOD'] === 'GET' && empty($_GET)) {
-    $output = [];
-    exec("ps aux | grep '[c]rond.php'", $output);
-    if(!$output) {
-        exec('php crond.php > /dev/null 2>/dev/null &');
+    $crondPid = (int)@file_get_contents(__DIR__ . '/data/crond.pid');
+    $crondAlive = false;
+    if ($crondPid > 0) {
+        $crondAlive = function_exists('posix_kill') ? @posix_kill($crondPid, 0) : @is_dir('/proc/' . $crondPid);
+    }
+    if (!$crondAlive) {
+        spawnBackgroundPhp('crond.php');
     }
 }
 
 // 简单随机字符串函数
 function randStr($len = 10) {
     return substr(bin2hex(random_bytes($len)), 0, $len);
+}
+
+// 校验管理密码：支持 password_hash 存储，并兼容旧版 md5 哈希（登录成功后自动升级）
+function verifyManagePassword($input, $stored) {
+    if (!is_string($input) || !is_string($stored) || $stored === '') return false;
+    if (password_get_info($stored)['algoName'] !== 'unknown') {
+        return password_verify($input, $stored);
+    }
+    if (preg_match('/^[a-f0-9]{32}$/i', $stored)) {
+        return hash_equals(strtolower($stored), md5($input));
+    }
+    return false;
 }
 
 $needSave = false;
@@ -45,21 +79,25 @@ foreach (['token', 'user_agent'] as $k) {
 if ($needSave) {
     file_put_contents(
         $configPath,
-        json_encode($Config, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE)
+        json_encode($Config, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE),
+        LOCK_EX
     );
 }
 
 // 处理密码更新请求
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['change_password'])) {
-    $newPassword = md5($_POST['new_password']);
+    $newPassword = is_string($_POST['new_password'] ?? null) ? $_POST['new_password'] : '';
+    $oldPassword = is_string($_POST['old_password'] ?? null) ? $_POST['old_password'] : '';
 
-    // 如果不是强制设置密码，则验证原密码
-    if (empty($forceChangePassword) && md5($_POST['old_password']) !== $Config['manage_password']) {
+    if ($newPassword === '') {
+        $passwordChangeError = "新密码不能为空";
+    } elseif (empty($forceChangePassword) && !verifyManagePassword($oldPassword, $Config['manage_password'])) {
+        // 如果不是强制设置密码，则验证原密码
         $passwordChangeError = "原密码错误";
     } else {
-        // 更新密码并写入配置
-        $Config['manage_password'] = $newPassword;
-        file_put_contents($configPath, json_encode($Config, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE));
+        // 更新密码（password_hash 存储）并写入配置
+        $Config['manage_password'] = password_hash($newPassword, PASSWORD_DEFAULT);
+        file_put_contents($configPath, json_encode($Config, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE), LOCK_EX);
         $passwordChanged = true;
         $forceChangePassword = false;
     }
@@ -67,12 +105,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['change_password'])) {
 
 // 检查是否提交登录表单
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['login'])) {
-    $password = md5($_POST['password']);
+    $inputPassword = is_string($_POST['password'] ?? null) ? $_POST['password'] : '';
 
     // 验证密码
-    if ($password === $Config['manage_password']) {
-        // 密码正确，设置会话变量
+    if (verifyManagePassword($inputPassword, $Config['manage_password'])) {
+        // 登录成功后重建会话 ID，防止会话固定攻击
+        session_regenerate_id(true);
         $_SESSION['loggedin'] = true;
+        // 旧版 md5 哈希在登录成功后自动升级为 password_hash
+        if (password_get_info($Config['manage_password'])['algoName'] === 'unknown') {
+            $Config['manage_password'] = password_hash($inputPassword, PASSWORD_DEFAULT);
+            file_put_contents($configPath, json_encode($Config, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE), LOCK_EX);
+        }
     } else {
         $error = "密码错误";
     }
@@ -119,11 +163,37 @@ function sortChannels($channels) {
 function updateConfigFields() {
     global $Config, $configPath;
 
-    // 获取和过滤表单数据
-    $config_keys = array_keys(array_filter($_POST, function($key) {
-        return $key !== 'update_config';
-    }, ARRAY_FILTER_USE_KEY));
-    
+    // 允许通过「保存配置」表单提交的字段白名单：
+    // 1) 防止任意 POST 键经 ${$key} 动态变量覆盖局部变量或写入配置（如 configPath、manage_password）
+    // 2) 仅接受标量值，避免数组注入
+    $allowed_post_keys = [
+        'xml_urls', 'days_to_keep', 'start_time', 'end_time', 'interval_hour', 'interval_minute',
+        'channel_mappings', 'channel_bind_epg',
+        'gen_xml', 'include_future_only', 'channel_fuzzy_match', 'ret_default', 'cht_to_chs', 'db_type',
+        'cached_type', 'mysql_host', 'mysql_dbname', 'mysql_username', 'mysql_password',
+        'gen_list_enable', 'check_update', 'proxy', 'token_range', 'user_agent_range', 'notify',
+        'access_log_enable', 'target_time_zone', 'ip_list_mode', 'live_source_config', 'live_url_comment',
+        'live_tvg_logo_enable', 'live_tvg_id_enable', 'live_tvg_name_enable', 'live_source_auto_sync',
+        'live_channel_name_process', 'gen_live_update_time', 'm3u_icon_first', 'ku9_secondary_grouping',
+        'tag_gen_mode', 'check_speed_filter', 'min_resolution_width', 'min_resolution_height',
+        'urls_limit', 'sort_by_delay', 'check_speed_auto_sync', 'check_speed_interval_factor',
+    ];
+    $config_keys = array_values(array_filter(array_keys($_POST), function($key) use ($allowed_post_keys) {
+        return in_array($key, $allowed_post_keys, true) && isset($_POST[$key]) && is_scalar($_POST[$key]);
+    }));
+
+    // 未被提交的字段沿用当前配置值，避免未定义变量
+    $xml_urls         = implode("\n", (array)($Config['xml_urls'] ?? []));
+    $start_time       = $Config['start_time'] ?? '00:00';
+    $end_time         = $Config['end_time'] ?? '23:59';
+    $interval_hour    = intdiv((int)($Config['interval_time'] ?? 0), 3600);
+    $interval_minute  = intdiv((int)($Config['interval_time'] ?? 0) % 3600, 60);
+    $mysql_host       = $Config['mysql']['host'] ?? '';
+    $mysql_dbname     = $Config['mysql']['dbname'] ?? '';
+    $mysql_username   = $Config['mysql']['username'] ?? '';
+    $mysql_password   = $Config['mysql']['password'] ?? '';
+    $target_time_zone = $Config['target_time_zone'] ?? 0;
+
     foreach ($config_keys as $key) {
         if ($key === 'target_time_zone') {
             ${$key} = ($_POST[$key] === '0') ? 0 : $_POST[$key];
@@ -186,11 +256,11 @@ function updateConfigFields() {
     }
 
     // 将新配置写回 config.json
-    file_put_contents($configPath, json_encode($Config, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE));
+    file_put_contents($configPath, json_encode($Config, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE), LOCK_EX);
 
     // 重新启动 crond.php ，设置新的定时任务
     if ($oldConfig['start_time'] !== $start_time || $oldConfig['end_time'] !== $end_time || $oldConfig['interval_time'] !== $interval_time) {
-        exec('php crond.php > /dev/null 2>/dev/null &');
+        spawnBackgroundPhp('crond.php');
     }
 
     // 清空缓存
@@ -223,6 +293,15 @@ try {
                 // 获取配置信息
                 $dbResponse = $Config;
                 
+                // 脱敏：不把管理密码哈希与数据库/缓存密码下发给前端（前端仅使用 token、token_md5 等字段）
+                unset($dbResponse['manage_password']);
+                if (isset($dbResponse['mysql']) && is_array($dbResponse['mysql'])) {
+                    unset($dbResponse['mysql']['password']);
+                }
+                if (isset($dbResponse['redis']) && is_array($dbResponse['redis'])) {
+                    unset($dbResponse['redis']['password']);
+                }
+
                 // 同时返回 MD5 token
                 if (isset($dbResponse['token'])) {
                     $dbResponse['token_md5'] = substr(md5($dbResponse['token']), 0, 8);
@@ -359,14 +438,16 @@ try {
                 }
                 $lines = implode("\n", array_map('cleanChannelName', $channels));
                 $cleanChannels = explode("\n", ($Config['cht_to_chs'] ?? false) ? t2s($lines) : $lines);
-                $epgData = $db->query("SELECT channel FROM epg_data")->fetchAll(PDO::FETCH_COLUMN);
+                // 去重后用哈希表做精确匹配，避免 in_array 在循环内退化为 O(N²)
+                $epgData = array_values(array_unique($db->query("SELECT channel FROM epg_data")->fetchAll(PDO::FETCH_COLUMN)));
+                $epgSet = array_flip($epgData);
                 $channelMap = array_combine($cleanChannels, $channels);
                 $matches = [];
                 foreach ($cleanChannels as $cleanChannel) {
                     $originalChannel = $channelMap[$cleanChannel];
                     $matchResult = null;
                     $matchType = '未匹配';
-                    if (in_array($cleanChannel, $epgData)) {
+                    if (isset($epgSet[$cleanChannel])) {
                         $matchResult = $cleanChannel;
                         $matchType = '精确匹配';
                         if ($cleanChannel !== $originalChannel) {
@@ -404,9 +485,9 @@ try {
             
             case 'get_live_data':
                 // 读取直播源文件内容
-                if (isset($_GET['live_source_config'])) {
+                if (isset($_GET['live_source_config']) && is_string($_GET['live_source_config'])) {
                     $Config['live_source_config'] = $_GET['live_source_config'];
-                    file_put_contents($configPath, json_encode($Config, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE));
+                    file_put_contents($configPath, json_encode($Config, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE), LOCK_EX);
                 }
                 
                 $sourceJsonPath = $liveDir . 'source.json';
@@ -517,9 +598,10 @@ try {
                 break;
 
             case 'download_source_data':
-                // 下载直播源数据
-                $url = filter_var(($_GET['url']), FILTER_VALIDATE_URL);
-                if ($url) {
+                // 下载直播源数据（仅允许 http/https，防止 file:// 等协议被滥用）
+                $url = filter_var(($_GET['url'] ?? ''), FILTER_VALIDATE_URL);
+                $urlScheme = $url ? strtolower((string)parse_url($url, PHP_URL_SCHEME)) : '';
+                if ($url && in_array($urlScheme, ['http', 'https'], true)) {
                     $result = httpRequest($url, '', 5);
                     if ($result['success']) {
                         $dbResponse = ['success' => true, 'data' => $result['body']];
@@ -678,8 +760,8 @@ try {
                     $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
                     $rows = array_reverse($rows); // 反转以保持时间顺序
                 } elseif ($afterId > 0) {
-                    // 加载新日志（轮询）
-                    $stmt = $db->prepare("SELECT * FROM access_log WHERE id > ? ORDER BY id ASC");
+                    // 加载新日志（轮询，限制单次返回条数，避免日志激增时一次拉取过多）
+                    $stmt = $db->prepare("SELECT * FROM access_log WHERE id > ? ORDER BY id ASC LIMIT 1000");
                     $stmt->execute([$afterId]);
                     $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
                 } else {
@@ -864,7 +946,12 @@ try {
                 break;
 
             case 'get_ip_list':
-                $filename = basename($_GET['file'] ?? 'ipBlackList.txt'); // 只允许基本文件名
+                // 仅允许读取 IP 黑白名单文件，避免读取 data 目录下的其他文件（如 config.json）
+                $filename = basename((string)($_GET['file'] ?? 'ipBlackList.txt'));
+                if (!in_array($filename, ['ipBlackList.txt', 'ipWhiteList.txt'], true)) {
+                    $dbResponse = ['success' => true, 'list' => []];
+                    break;
+                }
                 $file_path = __DIR__ . "/data/{$filename}";
             
                 if (file_exists($file_path)) {
@@ -897,7 +984,7 @@ try {
                     }
                     if ($redis->ping()) {
                         $Config['cached_type'] = 'redis';
-                        file_put_contents($configPath, json_encode($Config, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE));
+                        file_put_contents($configPath, json_encode($Config, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE), LOCK_EX);
                         $dbResponse = ['success' => true];
                     } else {
                         $dbResponse = ['success' => false];
@@ -980,8 +1067,8 @@ try {
                     $db->beginTransaction();
                     $db->exec("DELETE FROM gen_list");
                     $lines = array_filter(array_map('trim', explode("\n", $data)));
+                    $stmt = $db->prepare("INSERT INTO gen_list (channel) VALUES (:channel)");
                     foreach ($lines as $line) {
-                        $stmt = $db->prepare("INSERT INTO gen_list (channel) VALUES (:channel)");
                         $stmt->bindValue(':channel', $line, PDO::PARAM_STR);
                         $stmt->execute();
                     }
@@ -1000,7 +1087,22 @@ try {
                 $successFlag = false;
                 $message = "";
                 if ($zip->open($importFile) === TRUE) {
-                    if ($zip->extractTo('.')) {
+                    // 防止 Zip Slip：只允许解压到 data/ 目录内的相对路径，拒绝 ../、绝对路径和控制字符
+                    $safeEntries = true;
+                    for ($i = 0; $i < $zip->numFiles; $i++) {
+                        $entry = (string)$zip->getNameIndex($i);
+                        $normalized = str_replace('\\', '/', $entry);
+                        if ($normalized === '' || $normalized[0] === '/'
+                            || strpos($normalized, 'data/') !== 0
+                            || preg_match('#(^|/)\.\.(/|$)#', $normalized)
+                            || strpos($entry, "\0") !== false) {
+                            $safeEntries = false;
+                            break;
+                        }
+                    }
+                    if (!$safeEntries) {
+                        $message = "导入失败！压缩包包含非法路径。";
+                    } elseif ($zip->extractTo(__DIR__)) {
                         $successFlag = true;
                         $message = "导入成功！<br>3秒后自动刷新页面……";
                     } else {
@@ -1016,7 +1118,9 @@ try {
             case 'export_config':
                 $zip = new ZipArchive();
                 $zipFileName = 't.gz';
-                if ($zip->open($zipFileName, ZipArchive::CREATE | ZipArchive::OVERWRITE) === TRUE) {
+                // 导出文件写到系统临时目录，避免在 Web 根目录生成可被未授权下载的压缩包
+                $tmpZip = tempnam(sys_get_temp_dir(), 'epgzip_');
+                if ($tmpZip !== false && $zip->open($tmpZip, ZipArchive::CREATE | ZipArchive::OVERWRITE) === TRUE) {
                     $dataDir = __DIR__ . '/data';
                     $files = new RecursiveIteratorIterator(
                         new RecursiveDirectoryIterator($dataDir),
@@ -1032,17 +1136,31 @@ try {
                     $zip->close();
                     header('Content-Type: application/zip');
                     header('Content-Disposition: attachment; filename=' . $zipFileName);
-                    readfile($zipFileName);
-                    unlink($zipFileName);
+                    header('Content-Length: ' . filesize($tmpZip));
+                    readfile($tmpZip);
+                    @unlink($tmpZip);
+                } elseif ($tmpZip !== false) {
+                    @unlink($tmpZip);
                 }
                 exit;
 
             case 'upload_icon':
-                // 上传图标
+                // 上传图标：强制 basename 去除目录、限制 .png 扩展名并校验真实 MIME 类型
                 $file = $_FILES['iconFile'];
-                $fileName = $file['name'];
+                $fileName = basename(str_replace('\\', '/', (string)$file['name']));
                 $uploadFile = $iconDir . $fileName;
-                if ($file['type'] === 'image/png' && move_uploaded_file($file['tmp_name'], $uploadFile)) {
+                $validName = $fileName !== '' && $fileName[0] !== '.'
+                    && preg_match('/^[\w\-. \x{4e00}-\x{9fa5}]+\.png$/iu', $fileName) === 1;
+                $validMime = false;
+                if ($validName && is_uploaded_file($file['tmp_name'])) {
+                    if (class_exists('finfo')) {
+                        $validMime = (new finfo(FILEINFO_MIME_TYPE))->file($file['tmp_name']) === 'image/png';
+                    } else {
+                        $info = @getimagesize($file['tmp_name']);
+                        $validMime = is_array($info) && ($info['mime'] ?? '') === 'image/png';
+                    }
+                }
+                if ($validName && $validMime && move_uploaded_file($file['tmp_name'], $uploadFile)) {
                     $iconUrl = '/data/icon/' . basename($fileName);
                     echo json_encode(['success' => true, 'iconUrl' => $iconUrl]);
                 } else {
@@ -1061,7 +1179,7 @@ try {
                     if ($channelName === '【默认台标】') {
                         // 保存默认台标到 config.json
                         $Config['default_icon'] = $channelData['icon'] ?? '';
-                        file_put_contents($configPath, json_encode($Config, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE));
+                        file_put_contents($configPath, json_encode($Config, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE), LOCK_EX);
                     } else {
                         // 处理普通台标数据
                         $iconList[$channelName] = $channelData['icon'];
@@ -1084,11 +1202,16 @@ try {
                 exit;
 
             case 'upload_source_file':
-                // 上传直播源文件
+                // 上传直播源文件：强制 basename 去除目录，只允许安全的单层文件名，防止路径穿越写文件
                 $file = $_FILES['liveSourceFile'];
-                $uploadFile = $liveFileDir . $file['name'];
+                $fileName = basename(str_replace('\\', '/', (string)$file['name']));
+                if ($fileName === '' || $fileName[0] === '.' || preg_match('/^[\w\-. \x{4e00}-\x{9fa5}]+$/u', $fileName) !== 1) {
+                    echo json_encode(['success' => false, 'message' => '文件上传失败']);
+                    exit;
+                }
+                $uploadFile = $liveFileDir . $fileName;
             
-                if (move_uploaded_file($file['tmp_name'], $uploadFile)) {
+                if (is_uploaded_file($file['tmp_name']) && move_uploaded_file($file['tmp_name'], $uploadFile)) {
                     $liveSourceUrl = '/data/live/file/' . basename($file['name']);
                     $sourceFilePath = $liveDir . 'source.json';
             
@@ -1111,9 +1234,21 @@ try {
                 exit;
 
             case 'save_content_to_file':
-                // 保存内容到文件
-                $filePath = __DIR__ . ($_POST['file_path'] ?? '');
-                $content = $_POST['content'] ?? '';
+                // 保存内容到文件：只允许写入固定白名单文件，防止任意路径写入（路径穿越 / 写 PHP 脚本）
+                $relativePath = is_string($_POST['file_path'] ?? null) ? $_POST['file_path'] : '';
+                $allowedSavePaths = [
+                    '/data/ipWhiteList.txt',
+                    '/data/ipBlackList.txt',
+                    '/data/live/source.json',
+                    '/data/live/template.json',
+                ];
+                if (!in_array($relativePath, $allowedSavePaths, true)) {
+                    http_response_code(400);
+                    echo json_encode(['success' => false, 'msg' => '非法文件路径']);
+                    exit;
+                }
+                $filePath = __DIR__ . $relativePath;
+                $content = is_string($_POST['content'] ?? null) ? $_POST['content'] : '';
             
                 if (substr($filePath, -5) === '.json') {
                     $newData = json_decode($content, true);
@@ -1125,9 +1260,9 @@ try {
                     $oldData = file_exists($filePath) ? json_decode(file_get_contents($filePath), true) : [];
                     $oldData = is_array($oldData) ? $oldData : [];
                     $merged = array_replace($oldData, $newData);
-                    $ok = file_put_contents($filePath, json_encode($merged, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT));
+                    $ok = file_put_contents($filePath, json_encode($merged, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT), LOCK_EX);
                 } else {
-                    $ok = file_put_contents($filePath, str_replace('，', ',', $content));
+                    $ok = file_put_contents($filePath, str_replace('，', ',', $content), LOCK_EX);
                 }
             
                 echo json_encode(['success' => $ok !== false]);
@@ -1140,60 +1275,61 @@ try {
                 $Config['live_tvg_id_enable'] = (int)$_POST['live_tvg_id_enable'];
                 $Config['live_tvg_name_enable'] = (int)$_POST['live_tvg_name_enable'];
             
-                if (file_put_contents($configPath, json_encode($Config, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE)) === false) {
+                if (file_put_contents($configPath, json_encode($Config, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE), LOCK_EX) === false) {
                     http_response_code(500);
                     echo json_encode(['success' => false, 'message' => '保存配置文件失败']);
                     exit;
                 }
             
                 // 保存直播源信息
-                $content = json_decode($_POST['content'], true);
+                $content = json_decode(is_string($_POST['content'] ?? null) ? $_POST['content'] : '', true);
+                $content = is_array($content) ? $content : [];
                 
                 // 批量更新模式：仅更新传入的记录
-                $liveSourceConfig = $_POST['live_source_config'];
+                $liveSourceConfig = (string)$_POST['live_source_config'];
                 
                 try {
+                    // 字段列表与 SQL 在循环外只构建一次，预编译语句复用（原实现每条记录 prepare 4 次）
+                    $tagGenMode = ($Config['tag_gen_mode'] ?? 0);
+                    $baseFields = ['groupPrefix','groupTitle','channelName','chsChannelName','iconUrl',
+                                   'tvgId','tvgName','disable','modified','source'];
+                    $fields = $tagGenMode != 1 ? array_merge($baseFields, ['streamUrl']) : $baseFields;
+
+                    $updateSql = "UPDATE channels SET " . implode(', ', array_map(function($f){ return $f . ' = ?'; }, $fields))
+                               . " WHERE tag = ? AND config = ?";
+                    $insertFields = array_merge($fields, ['tag','config']);
+                    $insertSql = "INSERT INTO channels (" . implode(',', $insertFields) . ") VALUES ("
+                              . rtrim(str_repeat('?,', count($insertFields)), ',') . ")";
+
+                    $historyConfig = $liveSourceConfig . '__HISTORY__';
+                    $updateStmt = $db->prepare($updateSql);
+                    $deleteHistoryStmt = $db->prepare("DELETE FROM channels WHERE tag = ? AND config = ?");
+                    $insertStmt = $db->prepare($insertSql);
+
                     $db->beginTransaction();
                     
                     foreach ($content as $item) {
                         $tag = $item['tag'] ?? null;
                         if (!$tag) continue;
 
-                        // 基础更新字段
-                        $fields = ['groupPrefix','groupTitle','channelName','chsChannelName','iconUrl',
-                                   'tvgId','tvgName','disable','modified','source'];
-
-                        // 自动生成参数
+                        // 自动生成参数（与字段顺序保持一致）
                         $baseParams = [];
                         foreach ($fields as $f) {
-                            $baseParams[] = ($f === 'disable' || $f === 'modified') ? ($item[$f] ?? 0) : ($item[$f] ?? '');
+                            if ($f === 'streamUrl') {
+                                $baseParams[] = $item['streamUrl'] ?? '';
+                            } elseif ($f === 'disable' || $f === 'modified') {
+                                $baseParams[] = $item[$f] ?? 0;
+                            } else {
+                                $baseParams[] = $item[$f] ?? '';
+                            }
                         }
-
-                        // tag_gen_mode != 1 时才更新 streamUrl
-                        if (($Config['tag_gen_mode'] ?? 0) != 1) {
-                            $fields[] = 'streamUrl';
-                            $baseParams[] = $item['streamUrl'] ?? '';
-                        }
-
-                        // 生成 UPDATE SQL
-                        $updateSql = "UPDATE channels SET " . implode(', ', array_map(function($f){ return $f . ' = ?'; }, $fields))
-                                   . " WHERE tag = ? AND config = ?";
-
-                        // 生成 INSERT SQL
-                        $insertFields = array_merge($fields, ['tag','config']);
-                        $insertSql = "INSERT INTO channels (" . implode(',', $insertFields) . ") VALUES ("
-                                  . rtrim(str_repeat('?,', count($insertFields)), ',') . ")";
 
                         // 主配置 UPDATE
-                        $baseParams[] = $tag;
-                        $paramsMain = array_merge($baseParams, [$liveSourceConfig]);
-                        $db->prepare($updateSql)->execute($paramsMain);
+                        $updateStmt->execute(array_merge($baseParams, [$tag, $liveSourceConfig]));
 
                         // HISTORY 配置 UPDATE / INSERT
-                        $historyConfig = $liveSourceConfig . '__HISTORY__';
-                        $paramsHistory = array_merge($baseParams, [$historyConfig]);
-                        $db->prepare("DELETE FROM channels WHERE tag = ? AND config = ?")->execute([$tag, $historyConfig]);
-                        $db->prepare($insertSql)->execute($paramsHistory);
+                        $deleteHistoryStmt->execute([$tag, $historyConfig]);
+                        $insertStmt->execute(array_merge($baseParams, [$tag, $historyConfig]));
                     }
 
                     $db->commit();
@@ -1213,15 +1349,29 @@ try {
                 exit;
 
             case 'update_config_field':
-                // 更新单个字段
+                // 更新单个字段：只允许更新配置中已有的键（且禁止修改管理密码），避免任意键写入或越权改密
+                $allowedKeys = array_diff(array_keys($Config), ['manage_password']);
                 foreach ($_POST as $key => $value) {
-                    // 排除 update_config_field 字段
-                    if ($key !== 'update_config_field') {
+                    if ($key === 'update_config_field' || !in_array($key, $allowedKeys, true)) continue;
+
+                    if ($key === 'redis' && is_array($value)) {
+                        // 表单以 redis[host] / redis[port] / redis[password] 形式提交
+                        $redis = is_array($Config['redis'] ?? null) ? $Config['redis'] : [];
+                        foreach (['host', 'port', 'password'] as $subKey) {
+                            if (isset($value[$subKey]) && is_scalar($value[$subKey])) {
+                                $redis[$subKey] = (string)$value[$subKey];
+                            }
+                        }
+                        $Config['redis'] = $redis;
+                    } elseif (is_scalar($value)) {
                         $Config[$key] = is_numeric($value) ? intval($value) : $value;
                     }
                 }
-                if (file_put_contents($configPath, json_encode($Config, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE)) !== false) {
-                    echo json_encode(['success' => $Config]);
+                if (file_put_contents($configPath, json_encode($Config, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE), LOCK_EX) !== false) {
+                    // 返回配置时脱敏管理密码
+                    $respConfig = $Config;
+                    unset($respConfig['manage_password']);
+                    echo json_encode(['success' => $respConfig]);
                 } else {
                     http_response_code(500);
                     echo '保存失败';
@@ -1249,14 +1399,21 @@ try {
             
                     if ($rows) {
                         $db->beginTransaction();
+                        // 显式列出全部 13 列（原实现漏了 groupPrefix，导致列数不匹配、复制配置失败）
                         $insert = $db->prepare("INSERT INTO channels (
-                            groupTitle, channelName, chsChannelName, streamUrl,
+                            groupPrefix, groupTitle, channelName, chsChannelName, streamUrl,
                             iconUrl, tvgId, tvgName, disable, modified,
                             source, tag, config
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+                        $columns = ['groupPrefix', 'groupTitle', 'channelName', 'chsChannelName', 'streamUrl',
+                            'iconUrl', 'tvgId', 'tvgName', 'disable', 'modified', 'source', 'tag', 'config'];
                         foreach ($rows as $r) {
                             $r['config'] = $new;
-                            $insert->execute(array_values($r));
+                            $values = [];
+                            foreach ($columns as $column) {
+                                $values[] = $r[$column] ?? '';
+                            }
+                            $insert->execute($values);
                         }
                         $db->commit();
                     }
@@ -1272,7 +1429,7 @@ try {
                     }
                 }
                 $Config['live_source_config'] = $new;
-                file_put_contents($configPath, json_encode($Config, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE));
+                file_put_contents($configPath, json_encode($Config, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE), LOCK_EX);
                 exit;
 
             case 'save_ip_location':
@@ -1292,8 +1449,15 @@ try {
                 exit;
         }
     }
-} catch (Exception $e) {
-    // 处理数据库连接错误
+} catch (Throwable $e) {
+    // 统一异常兜底：记录日志并返回通用错误，避免把异常细节/堆栈输出给客户端
+    error_log('manage.php error: ' . $e->getMessage());
+    if (!headers_sent()) {
+        http_response_code(500);
+        header('Content-Type: application/json; charset=utf-8');
+    }
+    echo json_encode(['success' => false, 'message' => '服务器内部错误']);
+    exit;
 }
 
 // 生成配置管理表单

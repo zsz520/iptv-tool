@@ -28,6 +28,7 @@ RUN apk --no-cache --update \
     php83-mbstring \
     php83-mysqli \
     php83-mysqlnd \
+    php83-opcache \
     php83-openssl \
     php83-pdo_mysql \
     php83-pdo_pgsql \

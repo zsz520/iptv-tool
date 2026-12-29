@@ -29,6 +29,13 @@ if (php_sapi_name() !== 'cli' && (empty($_SESSION['loggedin']) || $_SESSION['log
 }
 session_write_close();
 
+// 跨站请求防护：拒绝跨站触发的测速/清理请求（CLI 后台任务不受影响）
+require_once 'public.php';
+if (!isSameOriginRequest()) {
+    http_response_code(403);
+    exit('跨站请求被拒绝。');
+}
+
 // 检测 ffmpeg 是否安装
 if (!shell_exec('which ffprobe')) {
     echo '<p>未检测到 ffmpeg 环境，请重新部署。<p>';
@@ -39,7 +46,7 @@ if (!shell_exec('which ffprobe')) {
 if (!empty($_GET['backgroundMode'])) {
     exec("pgrep -f ffprobe", $output);
     if (count($output) > 0) exit('已有任务在运行。');
-    exec("php check.php > /dev/null 2>&1 &");
+    spawnBackgroundPhp('check.php');
     exit('已切换至后台运行，关闭浏览器不影响执行。<br>请自行刷新页面查看结果。');
 }
 
@@ -140,10 +147,8 @@ $channelsInfoMap = [];
 $total = count($channels);
 $testedUrls = [];
 
-foreach ($channels as $i => $channel) {
-    $oriUrl = $channel[$streamUrlIndex];
-
-    // 获取 http-referrer、http-user-agent
+// 解析测速目标：从 channels.streamUrl 中提取实际请求地址与请求头（预筛与正式测速共用，保证口径一致）
+function parseCheckTarget($oriUrl, $token) {
     $requestHeaders = [];
     if (preg_match('/^#EXTVLCOPT:http-referrer=(.+)$/mi', $oriUrl, $m)) {
         $requestHeaders['Referer'] = trim($m[1]);
@@ -163,7 +168,108 @@ foreach ($channels as $i => $channel) {
     }
 
     // 处理带有 $ 的 URL
-    $streamUrl = strtok($raw, '$');
+    return [trim((string)strtok((string)$raw, '$')), $requestHeaders];
+}
+
+// 并发探测 URL 的传输层可达性：返回连接失败/超时的地址集合（HTTP 层错误仍交给 ffprobe 精确判断）
+function probeUnreachableUrls(array $targets) {
+    $unreachable = [];
+    if (empty($targets)) return $unreachable;
+
+    $mh = curl_multi_init();
+    $limit = 50; // 同时在途的探测数
+    $handles = [];
+    $urlByHandle = [];
+    $queue = $targets;
+
+    $fill = function () use (&$queue, &$handles, &$urlByHandle, $mh, $limit) {
+        while (count($handles) < $limit && !empty($queue)) {
+            $url = array_key_first($queue);
+            $headers = $queue[$url];
+            unset($queue[$url]);
+
+            $ch = curl_init($url);
+            $opts = [
+                CURLOPT_RETURNTRANSFER => true,
+                CURLOPT_FOLLOWLOCATION => true,
+                CURLOPT_MAXREDIRS      => 3,
+                CURLOPT_CONNECTTIMEOUT => 3,
+                CURLOPT_TIMEOUT        => 5,
+                CURLOPT_RANGE          => '0-1023',
+                CURLOPT_SSL_VERIFYPEER => false,
+                CURLOPT_SSL_VERIFYHOST => false,
+                CURLOPT_HTTPHEADER     => ['Accept: */*'],
+            ];
+            if (defined('CURLOPT_PROTOCOLS_STR')) {
+                $opts[CURLOPT_PROTOCOLS_STR] = 'http,https';
+                $opts[CURLOPT_REDIR_PROTOCOLS_STR] = 'http,https';
+            } else {
+                $opts[CURLOPT_PROTOCOLS] = CURLPROTO_HTTP | CURLPROTO_HTTPS;
+                $opts[CURLOPT_REDIR_PROTOCOLS] = CURLPROTO_HTTP | CURLPROTO_HTTPS;
+            }
+            if (!empty($headers['Referer'])) $opts[CURLOPT_REFERER] = $headers['Referer'];
+            if (!empty($headers['User-Agent'])) $opts[CURLOPT_USERAGENT] = $headers['User-Agent'];
+            curl_setopt_array($ch, $opts);
+            curl_multi_add_handle($mh, $ch);
+            $key = (int)$ch;
+            $handles[$key] = $ch;
+            $urlByHandle[$key] = $url;
+        }
+    };
+
+    $fill();
+    do {
+        curl_multi_exec($mh, $running);
+        if ($running) {
+            if (curl_multi_select($mh, 0.2) === -1) usleep(10000);
+        }
+        while ($info = curl_multi_info_read($mh)) {
+            $ch = $info['handle'];
+            $key = (int)$ch;
+            $url = $urlByHandle[$key] ?? '';
+            if ($url !== '' && $info['result'] !== 0) {
+                $unreachable[$url] = true; // 连接失败/超时等传输层错误：ffprobe 也必然失败
+            }
+            curl_multi_remove_handle($mh, $ch);
+            curl_close($ch);
+            unset($handles[$key], $urlByHandle[$key]);
+            $fill();
+        }
+    } while (!empty($handles) || !empty($queue));
+
+    curl_multi_close($mh);
+    return $unreachable;
+}
+
+// 可达性预筛：先并发探测所有未测速地址的连通性，连接失败的直接判为停用，避免逐个等待 ffprobe 超时
+$probeTargets = [];
+foreach ($channels as $probeChannel) {
+    [$probeUrl, $probeHeaders] = parseCheckTarget($probeChannel[$streamUrlIndex], $token);
+    if ($probeUrl === '' || isset($testedUrls[$probeUrl]) || isset($probeTargets[$probeUrl])) continue;
+    if ((int)$checkSpeedFilter === 1 && hitCheckSpeedFilterRule($probeUrl, $checkSpeedFilterRules) !== false) continue;
+    $probeTargets[$probeUrl] = $probeHeaders;
+}
+$unreachableUrls = probeUnreachableUrls($probeTargets);
+unset($probeTargets);
+
+// 预编译 channels_info 写入语句（循环内复用，避免每个频道重新 prepare）
+$infoSql = "INSERT INTO channels_info (streamUrl, resolution, speed)
+    VALUES (?, ?, ?)
+";
+$infoSql .= ($Config['db_type'] === 'sqlite')
+    ? " ON CONFLICT(streamUrl) DO UPDATE SET
+            resolution = excluded.resolution,
+            speed = excluded.speed"
+    : " ON DUPLICATE KEY UPDATE
+            resolution = VALUES(resolution),
+            speed = VALUES(speed)";
+$infoStmt = $db->prepare($infoSql);
+
+foreach ($channels as $i => $channel) {
+    $oriUrl = $channel[$streamUrlIndex];
+
+    // 解析实际请求地址与请求头（Referer / User-Agent / #PROXY / $ 后缀）
+    [$streamUrl, $requestHeaders] = parseCheckTarget($oriUrl, $token);
 
     $channelName = $channelNameIndex !== false ? $channel[$channelNameIndex] : '未知频道';
 
@@ -193,21 +299,30 @@ foreach ($channels as $i => $channel) {
     } else {
         // 使用 ffprobe 测速
         $startTime = microtime(true);
+        $output = [];
 
-        // 拼接 headers
-        $requestHeaderStr = '';
-        foreach ($requestHeaders as $k => $v) {
-            $requestHeaderStr .= "{$k}: {$v}\r\n";
+        if (isset($unreachableUrls[$streamUrl])) {
+            // 预筛已判定传输层不可达：与 ffprobe 失败的处理完全一致，直接判为停用
+            $returnVar = 1;
+            $duration = 0;
+        } else {
+            // 拼接 headers
+            $requestHeaderStr = '';
+            foreach ($requestHeaders as $k => $v) {
+                $requestHeaderStr .= "{$k}: {$v}\r\n";
+            }
+            $requestHeaderStr = $requestHeaderStr ? '-headers ' . escapeshellarg($requestHeaderStr) . ' ' : '';
+
+            $cmd = "ffprobe -rw_timeout 2000000 {$requestHeaderStr}"
+                 . "-v error -select_streams v:0 "
+                 . "-show_entries stream=width,height "
+                 . "-of csv=p=0 "
+                 . escapeshellarg($streamUrl);
+            // 注意：exec 会向已有数组追加输出，每次调用前必须重置，否则会串用上一个频道的分辨率
+            $output = [];
+            exec($cmd, $output, $returnVar);
+            $duration = round((microtime(true) - $startTime) * 1000);
         }
-        $requestHeaderStr = $requestHeaderStr ? '-headers ' . escapeshellarg($requestHeaderStr) . ' ' : '';
-
-        $cmd = "ffprobe -rw_timeout 2000000 {$requestHeaderStr}"
-             . "-v error -select_streams v:0 "
-             . "-show_entries stream=width,height "
-             . "-of csv=p=0 "
-             . escapeshellarg($streamUrl);
-        exec($cmd, $output, $returnVar);
-        $duration = round((microtime(true) - $startTime) * 1000);
 
         if ($returnVar !== 0) {
             echo '<strong><span style="color: red;">无法获取流信息，已停用</span></strong><br><br>';
@@ -237,20 +352,8 @@ foreach ($channels as $i => $channel) {
         $testedUrls[$streamUrl] = [$resolution, $speed, $disable, $modified];
     }
 
-    // 写入数据库
-    $sql = "
-        INSERT INTO channels_info (streamUrl, resolution, speed)
-        VALUES (?, ?, ?)
-    ";
-    $sql .= ($Config['db_type'] === 'sqlite')
-        ? " ON CONFLICT(streamUrl) DO UPDATE SET
-                resolution = excluded.resolution,
-                speed = excluded.speed"
-        : " ON DUPLICATE KEY UPDATE
-                resolution = VALUES(resolution),
-                speed = VALUES(speed)";
-    $stmt = $db->prepare($sql);
-    $stmt->execute([$oriUrl, $resolution, $speed]);
+    // 写入数据库（复用循环外预编译的语句）
+    $infoStmt->execute([$oriUrl, $resolution, $speed]);
 
     // 更新内存映射和频道状态
     $channelsInfoMap[$oriUrl] = is_numeric($speed) ? (int)$speed : PHP_INT_MAX;
@@ -309,7 +412,7 @@ foreach ($channels as $row) {
 }
 $db->commit();
 
-// 重新生成 M3U 和 TXT 文件
-generateLiveFiles($channelsData, 'tv', $liveSourceConfig, $saveOnly = true);
+// 重新生成 M3U 和 TXT 文件（第 3 个参数为 $saveOnly，原实现多传了一个参数导致 $saveOnly 实际收到配置名字符串）
+generateLiveFiles($channelsData, 'tv', true);
 
 ?>

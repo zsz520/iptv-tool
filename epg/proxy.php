@@ -22,7 +22,14 @@ if (!$encUrl) {
 
 // 解密 URL
 $url = decryptUrl($encUrl, $Config['token']);
-if ($url === false) {
+if (!is_string($url) || $url === '') {
+    http_response_code(403);
+    exit('Forbidden: Invalid URL');
+}
+
+// 仅允许代理 http/https 地址，禁止 file://、gopher:// 等协议（防任意文件读取与内网探测）
+$urlScheme = strtolower((string)parse_url($url, PHP_URL_SCHEME));
+if (!in_array($urlScheme, ['http', 'https'], true) || preg_match('/[\r\n\0]/', $url)) {
     http_response_code(403);
     exit('Forbidden: Invalid URL');
 }
@@ -40,9 +47,9 @@ if ($query_params) {
     $url .= (strpos($url, '?') === false ? '?' : '&') . http_build_query($query_params);
 }
 
-// 如果是 NOPROXY，直接跳转
+// 如果是 NOPROXY，直接跳转（清洗 CR/LF，防止响应头注入）
 if ($nop) {
-    header("Location: $url");
+    header('Location: ' . str_replace(["\r", "\n"], '', $url));
     exit;
 }
 

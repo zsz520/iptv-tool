@@ -44,10 +44,19 @@ $iconListMerged = array_merge($iconListDefault, $iconList); // 同一个键，�
 
 $Config = loadJson($configPath, '配置文件解析失败');
 
-// 获取 serverUrl
-$protocol = ($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? (($_SERVER['HTTPS'] ?? '') === 'on' ? 'https' : 'http'));
-$host = $_SERVER['HTTP_X_FORWARDED_HOST'] ?? $_SERVER['HTTP_HOST'] ?? '';
-$scriptDir = rtrim(dirname($_SERVER['SCRIPT_NAME']), '/');
+// 获取 serverUrl（对 Host / 代理头做白名单校验，防止 Host 头注入生成的链接与响应头）
+$forwardedProto = strtolower(trim(explode(',', (string)($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? ''))[0]));
+$protocol = ($forwardedProto === 'https' || ($_SERVER['HTTPS'] ?? '') === 'on') ? 'https' : 'http';
+$host = (string)($_SERVER['HTTP_X_FORWARDED_HOST'] ?? $_SERVER['HTTP_HOST'] ?? '');
+if (!preg_match('/^(?:[A-Za-z0-9](?:[A-Za-z0-9.\-]*[A-Za-z0-9])?|\[[0-9A-Fa-f:.]+\])(?::[0-9]{1,5})?$/', $host)) {
+    // 非法 Host（含换行、路径、空格等）时回退到服务器自身名称
+    $host = (string)($_SERVER['SERVER_NAME'] ?? 'localhost');
+    $port = (int)($_SERVER['SERVER_PORT'] ?? 0);
+    if ($port > 0 && !(($protocol === 'http' && $port === 80) || ($protocol === 'https' && $port === 443))) {
+        $host .= ':' . $port;
+    }
+}
+$scriptDir = rtrim(dirname($_SERVER['SCRIPT_NAME'] ?? ''), '/');
 $serverUrl = $protocol . '://' . $host . $scriptDir;
 
 // 移除 xmltv 软链接
@@ -69,6 +78,15 @@ try {
 
     $db = new PDO($dsn, $Config['mysql']['username'] ?? null, $Config['mysql']['password'] ?? null);
     $db->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
+
+    // SQLite 并发与性能基线：WAL 允许读写并发；busy_timeout 避免写锁冲突时立刻抛 database is locked
+    if ($is_sqlite) {
+        $db->exec('PRAGMA journal_mode = WAL');
+        $db->exec('PRAGMA synchronous = NORMAL');
+        $db->exec('PRAGMA busy_timeout = 5000');
+        $db->exec('PRAGMA temp_store = MEMORY');
+        $db->exec('PRAGMA cache_size = -20000');
+    }
 } catch (PDOException $e) {
     echo '数据库连接失败: ' . $e->getMessage();
     exit();
@@ -143,6 +161,30 @@ function initialDB() {
     ];
 
     foreach ($tables as $sql) $db->exec($sql);
+
+    // 索引：避免 channels / access_log / epg_data 按配置、标签或频道查询时全表扫描
+    // （MySQL 8 不支持 CREATE INDEX IF NOT EXISTS，已存在的索引会抛异常，忽略即可）
+    $indexes = [
+        'CREATE INDEX IF NOT EXISTS idx_channels_config ON channels(config)',
+        'CREATE INDEX IF NOT EXISTS idx_channels_config_modified ON channels(config, modified)',
+        'CREATE INDEX IF NOT EXISTS idx_channels_tag_config ON channels(tag, config)',
+        'CREATE INDEX IF NOT EXISTS idx_access_log_time ON access_log(access_time)',
+        'CREATE INDEX IF NOT EXISTS idx_access_log_ip ON access_log(client_ip)',
+        'CREATE INDEX IF NOT EXISTS idx_epg_data_channel ON epg_data(channel)',
+    ];
+    foreach ($indexes as $sql) {
+        $sql = $is_sqlite ? $sql : str_replace('CREATE INDEX IF NOT EXISTS', 'CREATE INDEX', $sql);
+        try {
+            $db->exec($sql);
+        } catch (PDOException $e) {
+            // 索引已存在（MySQL）时忽略
+        }
+    }
+}
+
+// 缓存键统一前缀：Redis 清理时只删除本应用写入的键，避免 flushAll() 误删共用实例中的数据
+if (!defined('CACHE_KEY_PREFIX')) {
+    define('CACHE_KEY_PREFIX', 'php-epg:');
 }
 
 // 获取缓存实例
@@ -179,9 +221,26 @@ function cacheFlush() {
     $cache = getCacheInstance();
     if (!$cache) return false;
 
-    $ok = $cache['type'] === 'memcached'
-        ? $cache['client']->flush()
-        : $cache['client']->flushAll();
+    if ($cache['type'] === 'memcached') {
+        // 内置 memcached 为本应用独占实例，可直接 flush
+        $ok = $cache['client']->flush();
+    } else {
+        // Redis 只按前缀 SCAN 删除，避免 flushAll() 清空共用实例中的其他业务数据
+        $ok = true;
+        try {
+            $redis = $cache['client'];
+            $iterator = null;
+            $redis->setOption(Redis::OPT_SCAN, Redis::SCAN_RETRY);
+            while (is_array($keys = $redis->scan($iterator, CACHE_KEY_PREFIX . '*', 500))) {
+                if (!empty($keys)) {
+                    $redis->del($keys);
+                }
+                if ((int)$iterator === 0) break;
+            }
+        } catch (Throwable $e) {
+            $ok = false;
+        }
+    }
 
     return $ok ? $cache['type'] : false;
 }
@@ -189,13 +248,14 @@ function cacheFlush() {
 // 读缓存
 function cacheGet($key) {
     $cache = getCacheInstance();
-    return $cache ? $cache['client']->get($key) : null;
+    return $cache ? $cache['client']->get(CACHE_KEY_PREFIX . $key) : null;
 }
 
 // 写缓存
 function cacheSet($key, $value, $ttl = 0) {
     $cache = getCacheInstance();
     if (!$cache) return false;
+    $key = CACHE_KEY_PREFIX . $key;
 
     if ($cache['type'] === 'memcached') {
         return $cache['client']->set($key, $value, $ttl);
@@ -206,6 +266,46 @@ function cacheSet($key, $value, $ttl = 0) {
     }
 
     return false;
+}
+
+// 原子写入文件：先写同目录临时文件再 rename，避免并发读者读到写了一半的内容
+function writeFileAtomic($path, $content) {
+    $tmp = $path . '.tmp.' . getmypid() . '.' . bin2hex(random_bytes(4));
+    if (@file_put_contents($tmp, $content) === false) {
+        @unlink($tmp);
+        return false;
+    }
+    if (!@rename($tmp, $path)) {
+        @unlink($tmp);
+        return false;
+    }
+    return true;
+}
+
+// 获取 CLI 版 PHP 可执行文件路径（FPM 下 PHP_BINARY 指向 php-fpm，不能直接用于 exec 后台任务）
+function phpCliPath() {
+    if (PHP_SAPI === 'cli' && defined('PHP_BINARY') && PHP_BINARY !== '') {
+        return PHP_BINARY;
+    }
+    $candidate = PHP_BINDIR . '/php';
+    if (@is_executable($candidate)) {
+        return $candidate;
+    }
+    return 'php';
+}
+
+// 后台异步执行本应用内的 CLI 脚本（用于把耗时的直播源解析移出 HTTP 请求线程）
+function spawnBackgroundPhp($script, array $args = []) {
+    $cmd = escapeshellarg(phpCliPath()) . ' ' . escapeshellarg(__DIR__ . '/' . $script);
+    foreach ($args as $arg) {
+        $cmd .= ' ' . escapeshellarg((string)$arg);
+    }
+    if (DIRECTORY_SEPARATOR === '\\') {
+        // Windows（本地开发/测试环境）：start /B 异步启动
+        @pclose(@popen('start /B "" ' . $cmd . ' > NUL 2>&1', 'r'));
+    } else {
+        @exec($cmd . ' > /dev/null 2>&1 &');
+    }
 }
 
 // 获取处理后的频道名：$t2s参数表示是否进行繁转简，默认 false
@@ -270,14 +370,65 @@ function isIconVariantSuffix($suffix) {
 function iconUrlMatch($channels, $getDefault = true) {
     global $Config, $iconListDefault, $iconListMerged, $serverUrl;
 
+    // 单请求内按频道名记忆化：同一频道在「频道 × 日期」遍历中只计算一次
+    static $memo = [];
+    $memoKey = (is_array($channels) ? implode("\x1E", $channels) : (string)$channels) . '|' . ($getDefault ? '1' : '0');
+    if (array_key_exists($memoKey, $memo)) {
+        return $memo[$memoKey];
+    }
+
+    // 模糊匹配索引：
+    //  - $buckets   反向匹配（台标名是查询名的子串）：按台标名首字符（小写）分桶
+    //  - $bigramIndex / $byteIndex 正向匹配（台标名包含查询名）：按台标名小写后的 2 字节 / 1 字节片段分桶
+    //  - $order     记录台标列表原始顺序，保证与全量扫描结果（含等长并列）完全一致
+    static $buckets = null;
+    static $bigramIndex = [];
+    static $byteIndex = [];
+    static $order = [];
+    if ($buckets === null) {
+        $buckets = [];
+        $bigramIndex = [];
+        $byteIndex = [];
+        $i = 0;
+        foreach ($iconListMerged as $channelName => $icon) {
+            $name = (string)$channelName;
+            $first = mb_substr(mb_strtolower($name, 'UTF-8'), 0, 1, 'UTF-8');
+            $buckets[$first][] = $name;
+            $order[$name] = $i++;
+
+            $lowerAscii = strtolower($name); // 与 stripos 一致的 ASCII 大小写折叠（字节级）
+            $len = strlen($lowerAscii);
+            $seenBigram = [];
+            $seenByte = [];
+            for ($k = 0; $k < $len; $k++) {
+                $b = $lowerAscii[$k];
+                if (!isset($seenByte[$b])) {
+                    $seenByte[$b] = true;
+                    $byteIndex[$b][] = $name;
+                }
+                if ($k + 1 < $len) {
+                    $bg = $b . $lowerAscii[$k + 1];
+                    if (!isset($seenBigram[$bg])) {
+                        $seenBigram[$bg] = true;
+                        $bigramIndex[$bg][] = $name;
+                    }
+                }
+            }
+        }
+    }
+
     // 支持传入字符串或数组
     $channelList = is_array($channels) ? $channels : [$channels];
     $fuzzy = $Config['channel_fuzzy_match'] ?? 1;
+    $result = null;
 
     foreach ($channelList as $originalChannel) {
+        $originalChannel = (string)$originalChannel;
+
         // 精确匹配
         if (isset($iconListMerged[$originalChannel])) {
-            return $iconListMerged[$originalChannel];
+            $result = $iconListMerged[$originalChannel];
+            break;
         }
 
         // 关闭模糊匹配：直接跳过
@@ -287,51 +438,85 @@ function iconUrlMatch($channels, $getDefault = true) {
 
         $bestMatch = null;
         $iconUrl = null;
+        $originalLower = mb_strtolower($originalChannel, 'UTF-8');
 
-        // 正向模糊匹配（原始频道名包含在列表中的频道名中）
-        foreach ($iconListMerged as $channelName => $icon) {
-            if (stripos($channelName, $originalChannel) !== false) {
-                if ($bestMatch === null || mb_strlen($channelName) < mb_strlen($bestMatch)) {
-                    $bestMatch = $channelName;
-                    $iconUrl = $icon;
+        // 正向模糊匹配（原始频道名包含在列表中的频道名中）：候选台标名必包含查询名的首 2 字节（或首字节）
+        if ($originalChannel !== '') {
+            $qLower = strtolower($originalChannel);
+            if (strlen($qLower) >= 2) {
+                $forwardCandidates = $bigramIndex[substr($qLower, 0, 2)] ?? [];
+            } else {
+                $forwardCandidates = $byteIndex[$qLower[0]] ?? [];
+            }
+            foreach ($forwardCandidates as $channelName) {
+                if (stripos($channelName, $originalChannel) !== false) {
+                    if ($bestMatch === null || mb_strlen($channelName) < mb_strlen($bestMatch)) {
+                        $bestMatch = $channelName;
+                        $iconUrl = $iconListMerged[$channelName];
+                    }
                 }
             }
         }
 
-        // 反向模糊匹配（列表中的频道名包含在原始频道名中）
-        if (!$iconUrl) {
-            foreach ($iconListMerged as $channelName => $icon) {
-                if (stripos($originalChannel, $channelName) === false) {
-                    continue;
+        // 反向模糊匹配（列表中的频道名包含在原始频道名中）：候选台标名的首字符必出现在原始频道名中
+        if (!$iconUrl && $originalChannel !== '') {
+            $chars = array_unique(preg_split('//u', $originalLower, -1, PREG_SPLIT_NO_EMPTY) ?: []);
+            $candidates = [];
+            foreach ($chars as $ch) {
+                foreach ($buckets[$ch] ?? [] as $channelName) {
+                    $candidates[$channelName] = true;
                 }
-
-                // 默认台标允许任意反向模糊匹配；自定义台标仅允许“频道名 + 清晰度/版本后缀”，
-                // 避免 XX新闻综合 被通用别名“新闻综合”截获
-                if (!isset($iconListDefault[$channelName])) {
-                    if (stripos($originalChannel, $channelName) !== 0) {
+            }
+            if (!empty($candidates)) {
+                // 按台标列表原始顺序遍历，保证与全量扫描时的选择结果（含等长并列）完全一致
+                $candidateNames = array_keys($candidates);
+                if (count($candidateNames) > 1) {
+                    usort($candidateNames, function ($a, $b) use ($order) {
+                        return ($order[$a] ?? PHP_INT_MAX) <=> ($order[$b] ?? PHP_INT_MAX);
+                    });
+                }
+                foreach ($candidateNames as $channelName) {
+                    $channelName = (string)$channelName;
+                    if (stripos($originalChannel, $channelName) === false) {
                         continue;
                     }
-                    $suffix = mb_substr($originalChannel, mb_strlen($channelName));
-                    if (!isIconVariantSuffix($suffix)) {
-                        continue;
-                    }
-                }
 
-                if ($bestMatch === null || mb_strlen($channelName) > mb_strlen($bestMatch)) {
-                    $bestMatch = $channelName;
-                    $iconUrl = $icon;
+                    // 默认台标允许任意反向模糊匹配；自定义台标仅允许“频道名 + 清晰度/版本后缀”，
+                    // 避免 XX新闻综合 被通用别名“新闻综合”截获
+                    if (!isset($iconListDefault[$channelName])) {
+                        if (stripos($originalChannel, $channelName) !== 0) {
+                            continue;
+                        }
+                        $suffix = mb_substr($originalChannel, mb_strlen($channelName));
+                        if (!isIconVariantSuffix($suffix)) {
+                            continue;
+                        }
+                    }
+
+                    if ($bestMatch === null || mb_strlen($channelName) > mb_strlen($bestMatch)) {
+                        $bestMatch = $channelName;
+                        $iconUrl = $iconListMerged[$channelName];
+                    }
                 }
             }
         }
 
         // 成功匹配则立即返回
         if ($iconUrl) {
-            return $iconUrl;
+            $result = $iconUrl;
+            break;
         }
     }
 
     // 所有候选频道都没有匹配，返回默认图标（如果配置中存在）
-    return $getDefault ? ($Config['default_icon'] ?? null) : null;
+    if ($result === null) {
+        $result = $getDefault ? ($Config['default_icon'] ?? null) : null;
+    }
+
+    if (count($memo) < 5000) {
+        $memo[$memoKey] = $result;
+    }
+    return $result;
 }
 
 function httpRequest($url, $userAgent = '', $timeout = 120, $connectTimeout = 10, $retry = 3, $postData = null) {
@@ -353,6 +538,15 @@ function httpRequest($url, $userAgent = '', $timeout = 120, $connectTimeout = 10
             'Accept: */*'
         ]
     ];
+
+    // 仅允许 http/https，防止通过畸形地址或跳转访问 file://、gopher:// 等协议
+    if (defined('CURLOPT_PROTOCOLS_STR')) {
+        $options[CURLOPT_PROTOCOLS_STR] = 'http,https';
+        $options[CURLOPT_REDIR_PROTOCOLS_STR] = 'http,https';
+    } else {
+        $options[CURLOPT_PROTOCOLS] = CURLPROTO_HTTP | CURLPROTO_HTTPS;
+        $options[CURLOPT_REDIR_PROTOCOLS] = CURLPROTO_HTTP | CURLPROTO_HTTPS;
+    }
 
     if ($postData !== null) {
         $options[CURLOPT_POST] = true;
@@ -408,6 +602,77 @@ function httpRequest($url, $userAgent = '', $timeout = 120, $connectTimeout = 10
         'error'   => $lastError ?: 'Request failed',
         'mtime'   => null,
     ];
+}
+
+// 判断 IP 是否属于私有 / 保留 / 链路本地 / 云元数据等不可作为外部请求目标的地址（用于阻断 SSRF）
+function isPrivateOrReservedIp($ip) {
+    if (!filter_var($ip, FILTER_VALIDATE_IP)) return true;
+    if (filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) === false) {
+        return true; // 私有网段、回环、链路本地(169.254/16、fe80::/10)、保留段
+    }
+    // PHP 的 NO_RES_RANGE 未覆盖 100.64.0.0/10（CGNAT，含部分云内网），单独判断
+    $bin = inet_pton($ip);
+    if ($bin !== false && strlen($bin) === 4) {
+        $long = ip2long($ip);
+        if ($long !== false && ($long & 0xFFC00000) === 0x64400000) return true;
+    }
+    return false;
+}
+
+// 校验用户提交的远程直播源/EPG 地址：仅允许 http/https，且解析结果不能指向内网或保留地址
+function isAllowedRemoteSourceUrl($url) {
+    $url = trim((string)$url);
+    if ($url === '' || strlen($url) > 2048 || preg_match('/[\r\n\0]/', $url)) return false;
+
+    $parts = parse_url($url);
+    if (!$parts || empty($parts['scheme']) || empty($parts['host'])) return false;
+    if (!in_array(strtolower($parts['scheme']), ['http', 'https'], true)) return false;
+
+    $host = $parts['host'];
+    $ips = [];
+    if (filter_var($host, FILTER_VALIDATE_IP)) {
+        $ips[] = $host;
+    } else {
+        $records = @dns_get_record($host, DNS_A | DNS_AAAA);
+        if (is_array($records)) {
+            foreach ($records as $r) {
+                if (!empty($r['ip'])) $ips[] = $r['ip'];
+                if (!empty($r['ipv6'])) $ips[] = $r['ipv6'];
+            }
+        }
+        if (empty($ips)) {
+            $v4 = @gethostbynamel($host);
+            if (is_array($v4)) $ips = $v4;
+        }
+    }
+    if (empty($ips)) return false;
+    foreach ($ips as $ip) {
+        if (isPrivateOrReservedIp($ip)) return false;
+    }
+    return true;
+}
+
+// 判断当前请求是否来自同源（防跨站请求伪造）：CLI 放行；无来源信息的非浏览器客户端放行
+function isSameOriginRequest() {
+    if (PHP_SAPI === 'cli') return true;
+
+    $site = strtolower(trim((string)($_SERVER['HTTP_SEC_FETCH_SITE'] ?? '')));
+    if ($site !== '') {
+        return $site === 'same-origin' || $site === 'none';
+    }
+
+    $source = (string)($_SERVER['HTTP_ORIGIN'] ?? ($_SERVER['HTTP_REFERER'] ?? ''));
+    if ($source === '') return true;
+
+    $srcHost = parse_url($source, PHP_URL_HOST);
+    $srcPort = parse_url($source, PHP_URL_PORT);
+    $httpHost = (string)($_SERVER['HTTP_HOST'] ?? '');
+    if (!$srcHost || $httpHost === '') return false;
+
+    if (strcasecmp($srcHost, preg_replace('/:\d+$/', '', $httpHost)) !== 0) return false;
+    if ($srcPort === null) return true;
+    $hostPort = preg_match('/:(\d+)$/', $httpHost, $m) ? (int)$m[1] : 0;
+    return $hostPort === 0 || $hostPort === (int)$srcPort;
 }
 
 // 日志记录函数
@@ -491,8 +756,12 @@ function insertDataToDatabase($channelsData, $db, $sourceUrl) {
                     : "INSERT IGNORE INTO epg_data (date, channel, epg_diyp) VALUES (:date, :channel, :epg_diyp)";
             }
 
-            // 准备并执行 SQL 语句
-            $stmt = $db->prepare($sql);
+            // 准备并执行 SQL 语句（同一 SQL 只 prepare 一次，批量入库时复用）
+            static $stmtCache = [];
+            if (!isset($stmtCache[$sql])) {
+                $stmtCache[$sql] = $db->prepare($sql);
+            }
+            $stmt = $stmtCache[$sql];
             $stmt->bindValue(':date', $date, PDO::PARAM_STR);
             $stmt->bindValue(':channel', $channelName, PDO::PARAM_STR);
             $stmt->bindValue(':epg_diyp', $diypContent, PDO::PARAM_STR);
@@ -532,18 +801,95 @@ function getExistingData() {
     return $existingData;
 }
 
+// 为频道名模糊匹配预建索引（精确表 + 首字符分桶 + 正/反向片段索引 + 原始顺序），供 dbChannelNameMatch 复用
+function buildDbChannelIndex(array $dbChannels) {
+    $exact = [];
+    $buckets = [];       // 反向：库内频道名是查询名的子串
+    $bigramIndex = [];   // 正向：库内频道名包含查询名（按小写后 2 字节片段分桶）
+    $byteIndex = [];     // 正向：查询名为单字节时按单字节分桶
+    $order = [];
+    $i = 0;
+    foreach ($dbChannels as $name) {
+        $name = (string)$name;
+        $exact[$name] = $name;
+        $first = mb_substr(mb_strtolower($name, 'UTF-8'), 0, 1, 'UTF-8');
+        $buckets[$first][] = $name;
+        $order[$name] = $i++;
+
+        $lowerAscii = strtolower($name); // 与 stripos 一致的 ASCII 大小写折叠（字节级）
+        $len = strlen($lowerAscii);
+        $seenBigram = [];
+        $seenByte = [];
+        for ($k = 0; $k < $len; $k++) {
+            $b = $lowerAscii[$k];
+            if (!isset($seenByte[$b])) {
+                $seenByte[$b] = true;
+                $byteIndex[$b][] = $name;
+            }
+            if ($k + 1 < $len) {
+                $bg = $b . $lowerAscii[$k + 1];
+                if (!isset($seenBigram[$bg])) {
+                    $seenBigram[$bg] = true;
+                    $bigramIndex[$bg][] = $name;
+                }
+            }
+        }
+    }
+    return ['exact' => $exact, 'buckets' => $buckets, 'bigram' => $bigramIndex, 'bytes' => $byteIndex, 'order' => $order];
+}
+
 // 频道数据模糊匹配函数
-function dbChannelNameMatch($channelName, $dbChannels) {
-    $channelName = trim($channelName);
+function dbChannelNameMatch($channelName, $dbChannels, $index = null) {
+    $channelName = trim((string)$channelName);
+    if ($index === null) {
+        $index = buildDbChannelIndex($dbChannels);
+    }
+
+    // 精确匹配，直接返回
+    if (isset($index['exact'][$channelName])) {
+        return $index['exact'][$channelName];
+    }
+    if ($channelName === '') {
+        return null;
+    }
+
+    // 候选集：
+    //  方向一（库内频道名包含查询名）：库内频道名必包含查询名的首 2 字节（或首字节）
+    //  方向二（查询名包含库内频道名）：库内频道名首字符必出现在查询名中
+    $lower = mb_strtolower($channelName, 'UTF-8');
+    $lowerAscii = strtolower($channelName);
+    $candidates = [];
+    if (strlen($lowerAscii) >= 2) {
+        foreach ($index['bigram'][substr($lowerAscii, 0, 2)] ?? [] as $name) {
+            $candidates[$name] = true;
+        }
+    } else {
+        foreach ($index['bytes'][$lowerAscii[0]] ?? [] as $name) {
+            $candidates[$name] = true;
+        }
+    }
+    foreach (array_unique(preg_split('//u', $lower, -1, PREG_SPLIT_NO_EMPTY) ?: []) as $ch) {
+        foreach ($index['buckets'][$ch] ?? [] as $name) {
+            $candidates[$name] = true;
+        }
+    }
+    if (empty($candidates)) {
+        return null;
+    }
+
+    // 按原始顺序评估候选，保持与原全量扫描完全一致的打分与并列取舍
+    $names = array_keys($candidates);
+    if (count($names) > 1) {
+        usort($names, function ($a, $b) use ($index) {
+            return ($index['order'][$a] ?? PHP_INT_MAX) <=> ($index['order'][$b] ?? PHP_INT_MAX);
+        });
+    }
+
     $bestMatch = null;
     $bestScore = 0;
 
-    foreach ($dbChannels as $dbChannel) {
-        // 精确匹配，直接返回
-        if ($dbChannel === $channelName) {
-            return $dbChannel;
-        }
-
+    foreach ($names as $dbChannel) {
+        $dbChannel = (string)$dbChannel;
         $score = 0;
 
         // 前缀匹配
@@ -599,8 +945,12 @@ function parseExtKu9Opt($raw, $groupTitle = '') {
 function doParseSourceInfo($urlLine = null, $parseAll = false) {
     global $db;
 
-    // 获取频道列表
-    $dbChannels = $db->query("SELECT DISTINCT channel FROM epg_data")->fetchAll(PDO::FETCH_COLUMN);
+    // 获取频道列表（同一请求/进程内只查询一次；parseAll 递归时复用）
+    static $dbChannelsCache = null;
+    if ($dbChannelsCache === null) {
+        $dbChannelsCache = $db->query("SELECT DISTINCT channel FROM epg_data")->fetchAll(PDO::FETCH_COLUMN);
+    }
+    $dbChannels = $dbChannelsCache;
 
     // 获取当前的最大执行时间，临时设置超时时间为 20 分钟
     $original_time_limit = ini_get('max_execution_time');
@@ -610,6 +960,8 @@ function doParseSourceInfo($urlLine = null, $parseAll = false) {
     $liveChannelNameProcess = $Config['live_channel_name_process'] ?? false; // 标记是否处理频道名
     $liveSourceConfig = $Config['live_source_config'] ?? 'default';
     $fuzzy = $Config['channel_fuzzy_match'] ?? 1;
+    // 频道名模糊匹配索引：所有源共用一份，避免逐行全量扫描
+    $dbChannelIndex = $fuzzy ? buildDbChannelIndex($dbChannels) : null;
     
     // 获取已存在的数据
     $existingData = getExistingData();
@@ -726,8 +1078,11 @@ function doParseSourceInfo($urlLine = null, $parseAll = false) {
         $isLocalFile = (stripos($sourceUrl, '/data/live/file/') === 0);
 
         if ($isLocalFile) {
-            $fullPath = __DIR__ . $sourceUrl;
-            if (file_exists($fullPath)) {
+            // 使用 realpath 限制在 data/live/file 目录内，防止 ../ 逃逸读取任意文件
+            $baseRealPath = realpath($liveFileDir);
+            $fullPath = realpath(__DIR__ . $sourceUrl);
+            if ($baseRealPath !== false && $fullPath !== false
+                && strpos($fullPath, $baseRealPath . DIRECTORY_SEPARATOR) === 0 && is_file($fullPath)) {
                 $urlContent = @file_get_contents($fullPath);
                 if ($urlContent !== false) {
                     $success = true;
@@ -735,6 +1090,7 @@ function doParseSourceInfo($urlLine = null, $parseAll = false) {
                     $error = error_get_last()['message'] ?? 'Failed to read local file';
                 }
             } else {
+                $fullPath = __DIR__ . $sourceUrl;
                 $error = "Local file not found: $fullPath";
             }
         } else {
@@ -1046,7 +1402,7 @@ function doParseSourceInfo($urlLine = null, $parseAll = false) {
             // 更新部分信息
             $row['streamUrl'] = $extOptStreamUrl;
             $cleanChannelName = cleanChannelName($chsChannelName);
-            $dbChannelName = $fuzzy ? dbChannelNameMatch($cleanChannelName, $dbChannels) : $cleanChannelName;
+            $dbChannelName = $fuzzy ? dbChannelNameMatch($cleanChannelName, $dbChannels, $dbChannelIndex) : $cleanChannelName;
             $finalChannelName = $dbChannelName ?: $cleanChannelName;
             $oriChannelName = $row['channelName'];
 
@@ -1190,7 +1546,8 @@ function generateLiveFiles($channelData, $fileName, $saveOnly = false) {
             }
         }
 
-        // 处理每个分组
+        // 处理每个分组（$cleanRowNameCache：同一源频道名在多轮模板匹配中只做一次 cleanChannelName）
+        $cleanRowNameCache = [];
         foreach ($templateGroups as $templateGroupTitle => $groupInfo) {
             // 如果没有指定频道，直接检查来源、分组标题是否匹配
             if (empty($groupInfo['channels'])) {
@@ -1289,8 +1646,11 @@ function generateLiveFiles($channelData, $fileName, $saveOnly = false) {
                             continue;
                         }
 
-                        // 检查频道名称是否匹配
-                        $cleanChsChannelName = cleanChannelName($chsChannelName);
+                        // 检查频道名称是否匹配（清洗结果按频道名缓存，避免内层循环重复计算）
+                        if (!isset($cleanRowNameCache[$chsChannelName])) {
+                            $cleanRowNameCache[$chsChannelName] = cleanChannelName($chsChannelName);
+                        }
+                        $cleanChsChannelName = $cleanRowNameCache[$chsChannelName];
 
                         // CGTN 和 CCTV 不进行模糊匹配
                         if (
@@ -1512,55 +1872,81 @@ function generateLiveFiles($channelData, $fileName, $saveOnly = false) {
     if ($fileName === 'tv') {
         $fileName = 'file/' . md5($liveSourceConfig);
 
-        // 删除当前 liveSourceConfig 对应的旧数据
-        $stmt = $db->prepare("DELETE FROM channels WHERE config = ?");
-        $stmt->execute([$liveSourceConfig]);
-    
-        // 批量插入新数据
+        // 删除与重建放在同一事务中，避免并发读者在提交前读到空列表
         $db->beginTransaction();
-        $insertStmt = $db->prepare("
-            INSERT INTO channels (
-                groupPrefix, groupTitle, channelName, chsChannelName, streamUrl,
-                iconUrl, tvgId, tvgName, disable, modified,
-                source, tag, config
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ");
-        foreach ($channelData as $row) {
-            $insertStmt->execute([
-                $row['groupPrefix'] ?? '',
-                $row['groupTitle'] ?? '',
-                $row['channelName'] ?? '',
-                $row['chsChannelName'] ?? '',
-                $row['streamUrl'] ?? '',
-                $row['iconUrl'] ?? '',
-                $row['tvgId'] ?? '',
-                $row['tvgName'] ?? '',
-                $row['disable'] ?? 0,
-                $row['modified'] ?? 0,
-                $row['source'] ?? '',
-                $row['tag'] ?? '',
-                $liveSourceConfig
-            ]);
+        try {
+            // 删除当前 liveSourceConfig 对应的旧数据
+            $stmt = $db->prepare("DELETE FROM channels WHERE config = ?");
+            $stmt->execute([$liveSourceConfig]);
+
+            // 批量插入新数据
+            $insertStmt = $db->prepare("
+                INSERT INTO channels (
+                    groupPrefix, groupTitle, channelName, chsChannelName, streamUrl,
+                    iconUrl, tvgId, tvgName, disable, modified,
+                    source, tag, config
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ");
+            foreach ($channelData as $row) {
+                $insertStmt->execute([
+                    $row['groupPrefix'] ?? '',
+                    $row['groupTitle'] ?? '',
+                    $row['channelName'] ?? '',
+                    $row['chsChannelName'] ?? '',
+                    $row['streamUrl'] ?? '',
+                    $row['iconUrl'] ?? '',
+                    $row['tvgId'] ?? '',
+                    $row['tvgName'] ?? '',
+                    $row['disable'] ?? 0,
+                    $row['modified'] ?? 0,
+                    $row['source'] ?? '',
+                    $row['tag'] ?? '',
+                    $liveSourceConfig
+                ]);
+            }
+            $db->commit();
+        } catch (Throwable $e) {
+            if ($db->inTransaction()) $db->rollBack();
+            throw $e;
         }
-        $db->commit();
     }
 
-    // 保存 M3U / TXT 文件
-    file_put_contents("{$liveDir}{$fileName}.m3u", $m3uContent);
-    file_put_contents("{$liveDir}{$fileName}.txt", $txtContent);
+    // 保存 M3U / TXT 文件（原子替换，避免并发请求读到写了一半的文件）
+    writeFileAtomic("{$liveDir}{$fileName}.m3u", $m3uContent);
+    writeFileAtomic("{$liveDir}{$fileName}.txt", $txtContent);
 }
 
 // 加密 URL
+// 新格式：'v2:' + base64url(12 字节随机 nonce | 16 字节 GCM tag | 密文)，带完整性校验可防篡改；
+// 旧格式（固定 IV 的 AES-256-CBC）仍可解密，保证已分发出去的代理链接继续可用。
 function encryptUrl($url, $token) {
-    $key = substr(hash('sha256', $token), 0, 32);
-    $iv  = substr(hash('md5', $token), 0, 16);
-    return base64_encode(openssl_encrypt($url, 'AES-256-CBC', $key, OPENSSL_RAW_DATA, $iv));
+    $key = hash('sha256', (string)$token, true);
+    $nonce = random_bytes(12);
+    $tag = '';
+    $cipher = openssl_encrypt((string)$url, 'aes-256-gcm', $key, OPENSSL_RAW_DATA, $nonce, $tag);
+    if ($cipher === false) {
+        return '';
+    }
+    return 'v2:' . rtrim(strtr(base64_encode($nonce . $tag . $cipher), '+/', '-_'), '=');
 }
 
 // 解密 URL
 function decryptUrl($enc, $token) {
-    $key = substr(hash('sha256', $token), 0, 32);
-    $iv  = substr(hash('md5', $token), 0, 16);
-    return openssl_decrypt(base64_decode($enc), 'AES-256-CBC', $key, OPENSSL_RAW_DATA, $iv);
+    $enc = (string)$enc;
+    $key = hash('sha256', (string)$token, true);
+
+    if (strpos($enc, 'v2:') === 0) {
+        $raw = base64_decode(strtr(substr($enc, 3), '-_', '+/'), true);
+        if ($raw === false || strlen($raw) < 28) return false;
+        $nonce  = substr($raw, 0, 12);
+        $tag    = substr($raw, 12, 16);
+        $cipher = substr($raw, 28);
+        return openssl_decrypt($cipher, 'aes-256-gcm', $key, OPENSSL_RAW_DATA, $nonce, $tag);
+    }
+
+    // 兼容旧版：AES-256-CBC + 固定 IV（md5(token)）
+    $oldKey = substr(hash('sha256', (string)$token), 0, 32);
+    $oldIv  = substr(hash('md5', (string)$token), 0, 16);
+    return openssl_decrypt(base64_decode($enc), 'AES-256-CBC', $oldKey, OPENSSL_RAW_DATA, $oldIv);
 }
 ?>

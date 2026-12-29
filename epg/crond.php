@@ -27,20 +27,39 @@ function logCronMessage($message) {
     }
 }
 
-// 防止多进程同时运行
+// 防止多进程同时运行：单实例文件锁 + PID 文件（先礼貌通知旧进程退出，避免 SIGKILL 打断正在写库的事务）
 $currentPid = posix_getpid();
-$processName = 'crond.php';
-$oldPids = [];
-exec("pgrep -f '{$processName}'", $oldPids);
-foreach ($oldPids as $pid) {
-    if ($pid != $currentPid && posix_kill($pid, 0)) {
-        if (posix_kill($pid, 9)) {
-            logCronMessage("【终止旧进程】 {$pid}");
+$lockFile = __DIR__ . '/data/crond.lock';
+$pidFile  = __DIR__ . '/data/crond.pid';
+$lockFp = @fopen($lockFile, 'c');
+$acquired = $lockFp && flock($lockFp, LOCK_EX | LOCK_NB);
+if (!$acquired) {
+    $oldPid = (int)@file_get_contents($pidFile);
+    if ($oldPid > 0 && $oldPid !== $currentPid && @posix_kill($oldPid, 0)) {
+        if (posix_kill($oldPid, 15)) { // SIGTERM
+            logCronMessage("【终止旧进程】 {$oldPid}");
+            for ($i = 0; $i < 30 && @posix_kill($oldPid, 0); $i++) {
+                usleep(100000);
+            }
+            if (@posix_kill($oldPid, 0) && posix_kill($oldPid, 9)) {
+                logCronMessage("【强制结束旧进程】 {$oldPid}");
+            }
         } else {
-            logCronMessage("【无法终止旧进程】 {$pid}");
+            logCronMessage("【无法终止旧进程】 {$oldPid}");
         }
     }
+    // 等待旧进程释放锁后再接管
+    for ($i = 0; $i < 50 && !$acquired; $i++) {
+        usleep(100000);
+        if ($lockFp && flock($lockFp, LOCK_EX | LOCK_NB)) {
+            $acquired = true;
+        }
+    }
+    if (!$acquired) {
+        exit;
+    }
 }
+file_put_contents($pidFile, (string)$currentPid);
 
 // 加载配置
 $interval_time = $Config['interval_time'] ?? 0;
@@ -103,7 +122,8 @@ while (true) {
     foreach ($execution_times as $idx => $t) {
         $t_sec = $t['h']*3600 + $t['m']*60;
         if ($now_sec >= $t_sec && $now_sec < $t_sec + 60) { // 踩点
-            exec('php ' . __DIR__ . '/update.php &');
+            // 使用 CLI PHP 绝对路径后台启动 update.php（update.php 内部有 flock，重叠触发会自动跳过）
+            exec(escapeshellarg(phpCliPath()) . ' ' . escapeshellarg(__DIR__ . '/update.php') . ' > /dev/null 2>&1 &');
             static $check_counter = 0;
             logCronMessage("【成功执行】 update.php (" . ++$check_counter . ")");
 
@@ -117,7 +137,7 @@ while (true) {
             $Config = json_decode(@file_get_contents(__DIR__ . '/data/config.json'), true);
             $check_interval_factor = $Config['check_speed_interval_factor'] ?? 1;
             if (($Config['check_speed_auto_sync'] ?? false) && ($check_counter % $check_interval_factor === 0)) {
-                exec('php ' . __DIR__ . '/check.php backgroundMode=1 > /dev/null 2>/dev/null &');
+                spawnBackgroundPhp('check.php');
                 logCronMessage("【测速校验】 已在后台运行 (" . ($check_counter / $check_interval_factor) . ")");
             }
 

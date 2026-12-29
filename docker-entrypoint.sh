@@ -47,6 +47,7 @@ cat <<'EOF' > /etc/nginx/php-fastcgi.conf
 include fastcgi_params;
 fastcgi_pass 127.0.0.1:9000;
 fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+fastcgi_param HTTPS $https if_not_empty;
 fastcgi_param REWRITE_ENABLE 1;
 fastcgi_buffers 16 32k;
 fastcgi_buffer_size 32k;
@@ -85,6 +86,14 @@ location ~ \.php$ {
 
 # Allow larger uploads
 client_max_body_size 100M;
+
+# Gzip 压缩文本类响应（XMLTV / JSON / M3U 体积可降 80% 以上）
+gzip on;
+gzip_comp_level 5;
+gzip_min_length 1024;
+gzip_proxied any;
+gzip_vary on;
+gzip_types text/plain text/css application/json application/xml text/xml application/javascript text/javascript application/vnd.apple.mpegurl image/svg+xml;
 EOF
 
 
@@ -177,10 +186,41 @@ sed -i "s/memory_limit = .*/memory_limit = ${PHP_MEMORY_LIMIT}/" /etc/php83/php.
 sed -i "s#^;date.timezone =\$#date.timezone = \"${TZ}\"#" /etc/php83/php.ini
 sed -i "s/upload_max_filesize = .*/upload_max_filesize = 100M/" /etc/php83/php.ini
 sed -i "s/post_max_size = .*/post_max_size = 100M/" /etc/php83/php.ini
+sed -i "s/^max_execution_time = .*/max_execution_time = 300/" /etc/php83/php.ini
+
+# PHP 性能与安全基线：启用 opcache（无需每次请求重新编译 PHP 文件），关闭 expose_php
+mkdir -p /etc/php83/conf.d
+cat <<'EOF' > /etc/php83/conf.d/99-iptv-tuning.ini
+opcache.enable=1
+opcache.enable_cli=1
+opcache.memory_consumption=128
+opcache.interned_strings_buffer=16
+opcache.max_accelerated_files=10000
+opcache.validate_timestamps=0
+opcache.save_comments=1
+realpath_cache_size=4096K
+realpath_cache_ttl=600
+expose_php=Off
+EOF
 
 # Run PHP-FPM as nginx user
 sed -i 's/^user = .*/user = nginx/' /etc/php83/php-fpm.d/www.conf
 sed -i 's/^group = .*/group = nginx/' /etc/php83/php-fpm.d/www.conf
+
+# 调整 php-fpm 进程池（Alpine 默认 pm.max_children=5，并发稍高即排队）；缺少配置项时追加
+sed -i -e 's/^pm = .*/pm = dynamic/' \
+       -e 's/^pm.max_children = .*/pm.max_children = 32/' \
+       -e 's/^pm.start_servers = .*/pm.start_servers = 4/' \
+       -e 's/^pm.min_spare_servers = .*/pm.min_spare_servers = 2/' \
+       -e 's/^pm.max_spare_servers = .*/pm.max_spare_servers = 8/' \
+       -e 's/^pm.max_requests = .*/pm.max_requests = 500/' \
+       -e 's/^;*slowlog = .*/slowlog = \/proc\/self\/fd\/2/' \
+       -e 's/^;*request_slowlog_timeout = .*/request_slowlog_timeout = 10s/' \
+       /etc/php83/php-fpm.d/www.conf
+for kv in "pm = dynamic" "pm.max_children = 32" "pm.start_servers = 4" "pm.min_spare_servers = 2" "pm.max_spare_servers = 8" "pm.max_requests = 500"; do
+    key=$(echo "$kv" | cut -d'=' -f1 | tr -d ' ')
+    grep -q "^${key} =" /etc/php83/php-fpm.d/www.conf || printf '%s\n' "$kv" >> /etc/php83/php-fpm.d/www.conf
+done
 
 # Set system timezone
 if [ -e /etc/localtime ]; then rm -f /etc/localtime; fi

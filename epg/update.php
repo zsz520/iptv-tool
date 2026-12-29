@@ -17,6 +17,20 @@ if (php_sapi_name() !== 'cli' && (empty($_SESSION['loggedin']) || $_SESSION['log
 }
 session_write_close();
 
+// 跨站请求防护：拒绝跨站触发的数据更新请求（CLI 定时任务不受影响）
+require_once 'public.php';
+if (!isSameOriginRequest()) {
+    http_response_code(403);
+    exit('跨站请求被拒绝。');
+}
+
+// 防止多个更新任务同时运行（定时任务与手动触发重叠）：文件锁，拿不到锁直接跳过
+$updateLockFp = @fopen(__DIR__ . '/data/update.lock', 'c');
+if (!$updateLockFp || !flock($updateLockFp, LOCK_EX | LOCK_NB)) {
+    echo PHP_SAPI === 'cli' ? "已有更新任务在运行，本次跳过。\n" : '已有更新任务在运行，请稍后再试。';
+    exit;
+}
+
 // 禁用 PHP 输出缓冲
 ob_implicit_flush(true);
 @ob_end_flush();
@@ -89,9 +103,12 @@ function deleteOldData($db, $thresholdDate, &$log_messages) {
 function getFormatTime($time, $time_offset) {
     global $Config, $target_time_zone;
 
-    preg_match('/^(\d{14})\s*([+-]\d{4})$/', $time, $m);
+    // 兼容不带时区偏移的时间串（缺省按 +0800 处理），格式非法时返回空日期以便调用方跳过
+    if (!preg_match('/^(\d{14})\s*([+-]\d{4})?$/', trim((string)$time), $m)) {
+        return ['', ''];
+    }
     $base_time = $m[1];
-    $source_offset = $m[2];
+    $source_offset = isset($m[2]) && $m[2] !== '' ? $m[2] : '+0800';
 
     // 用 UTC 时区解析基础时间，避免系统时区干扰
     $dt = DateTime::createFromFormat('YmdHis', $base_time, new DateTimeZone('UTC'));
@@ -179,7 +196,7 @@ function getChannelBindEPG() {
 }
 
 // 下载 XML 数据并存入数据库
-function downloadXmlData($xml_url, $userAgent, $db, &$log_messages, $gen_list, $white_list, $black_list, $time_offset, $replacePattern, $bindPattern) {
+function downloadXmlData($xml_url, $userAgent, $db, &$log_messages, $gen_list, $white_list, $black_list, $time_offset, $replacePattern, $bindPattern, $retryCount = 0) {
     global $Config;
     $isLocalFile = (stripos($xml_url, '/data/epg/') === 0);
     if ($isLocalFile) {
@@ -221,19 +238,27 @@ function downloadXmlData($xml_url, $userAgent, $db, &$log_messages, $gen_list, $
         : round($fileSize / 1024, 2) . ' KB';
     logMessage($log_messages, "【下载】 成功 | xml 文件大小：{$fileSizeReadable}{$mtimeStr}");
     
-    $xml_data = mb_convert_encoding(trim($xml_data), 'UTF-8'); // 转换成 UTF-8 编码
+    $xml_data = trim($xml_data);
+    if (strpos($xml_data, "\xEF\xBB\xBF") === 0) {
+        $xml_data = substr($xml_data, 3); // 去掉 UTF-8 BOM
+    }
+    // 转换成 UTF-8 编码：显式识别源编码，避免默认按内部编码(UTF-8)直接转码导致 GBK 等源乱码
+    $detectedEncoding = mb_detect_encoding($xml_data, ['UTF-8', 'GB18030', 'GBK', 'BIG-5', 'ISO-8859-1'], true);
+    if ($detectedEncoding && !in_array(strtoupper($detectedEncoding), ['UTF-8', 'ASCII'], true)) {
+        $xml_data = mb_convert_encoding($xml_data, 'UTF-8', $detectedEncoding);
+    }
 
     // 简单验证xmltv格式
     if (stripos($xml_data, '<tv') === false) {
-        static $retryCount = 0;
+        // 重试次数改为按数据源独立计数（原 static 变量会在多个源之间共享，导致后续源不再重试）
         if (!$isLocalFile && $retryCount < 5) {
-            $retryCount++;
-            logMessage($log_messages, "【格式错误！！！】 不是有效的xmltv文件，10秒后重试 ({$retryCount}/5)", true);
+            $nextRetry = $retryCount + 1;
+            logMessage($log_messages, "【格式错误！！！】 不是有效的xmltv文件，10秒后重试 ({$nextRetry}/5)", true);
             sleep(10);
             return downloadXmlData(
                 $xml_url, $userAgent, $db, $log_messages, 
                 $gen_list, $white_list, $black_list, 
-                $time_offset, $replacePattern, $bindPattern
+                $time_offset, $replacePattern, $bindPattern, $nextRetry
             );
         }
 
@@ -341,7 +366,13 @@ function processXmlData($xml_url, $xml_data, $db, $gen_list, $white_list, $black
     $skipCount = 0;
 
     $reader = new XMLReader();
-    if (!$reader->XML($xml_data)) {
+    // 先将 XML 写入临时文件再用 XMLReader::open 流式读取，避免整份文档在内存中重复驻留；脚本结束自动清理
+    $tmpXmlFile = tempnam(sys_get_temp_dir(), 'epgxml_');
+    if ($tmpXmlFile === false || file_put_contents($tmpXmlFile, $xml_data) === false) {
+        throw new Exception("无法写入临时 XML 文件");
+    }
+    register_shutdown_function(function () use ($tmpXmlFile) { @unlink($tmpXmlFile); });
+    if (!$reader->open($tmpXmlFile, null, LIBXML_NONET | LIBXML_COMPACT)) {
         throw new Exception("无法解析 XML 数据");
     }
 
@@ -395,7 +426,7 @@ function processXmlData($xml_url, $xml_data, $db, $gen_list, $white_list, $black
     }
 
     $reader->close();
-    $reader->XML($xml_data); // 重置 XMLReader
+    $reader->open($tmpXmlFile, null, LIBXML_NONET | LIBXML_COMPACT); // 重置 XMLReader（复用临时文件）
     while ($reader->read() && $reader->name !== 'programme');
 
     $currentChannelProgrammes = [];
@@ -522,10 +553,11 @@ function processIconListAndXmltv($db, $gen_list_mapping, &$log_messages) {
         return;
     }
     
-    // 创建 XMLWriter 实例
+    // 创建 XMLWriter 实例（先写临时文件，完成后原子替换，避免客户端读到写了一半的 XML）
     $xmlFilePath = __DIR__ . '/data/t.xml';
+    $tmpXmlPath = $xmlFilePath . '.tmp.' . getmypid();
     $xmlWriter = new XMLWriter();
-    $xmlWriter->openUri($xmlFilePath);
+    $xmlWriter->openUri($tmpXmlPath);
     $xmlWriter->startDocument('1.0', 'UTF-8');
     $xmlWriter->startElement('tv');
     $xmlWriter->writeAttribute('generator-info-name', 'Tak');
@@ -614,6 +646,13 @@ function processIconListAndXmltv($db, $gen_list_mapping, &$log_messages) {
     $xmlWriter->endElement(); // tv
     $xmlWriter->endDocument();
     $xmlWriter->flush();
+    $xmlWriter = null; // 释放文件句柄，确保随后 rename 成功（Windows 下尤其需要）
+
+    if (!@rename($tmpXmlPath, $xmlFilePath)) {
+        @unlink($tmpXmlPath);
+        logMessage($log_messages, "【预告文件】 写入 t.xml 失败", true);
+        return;
+    }
 
     // 所有频道数据写入完成后，生成 t.xml.gz 文件
     compressXmlFile($xmlFilePath);
@@ -624,10 +663,17 @@ function processIconListAndXmltv($db, $gen_list_mapping, &$log_messages) {
 // 生成 t.xml.gz 压缩文件
 function compressXmlFile($xmlFilePath) {
     $gzFilePath = $xmlFilePath . '.gz';
+    $tmpGzPath = $gzFilePath . '.tmp.' . getmypid();
 
-    // 打开原文件和压缩文件
+    // 打开原文件和临时压缩文件（压缩等级 6：体积与等级 9 接近，耗时明显更低）
     $file = fopen($xmlFilePath, 'rb');
-    $gzFile = gzopen($gzFilePath, 'wb9'); // 最高压缩等级
+    $gzFile = gzopen($tmpGzPath, 'wb6');
+    if (!$file || !$gzFile) {
+        if ($file) fclose($file);
+        if ($gzFile) gzclose($gzFile);
+        @unlink($tmpGzPath);
+        return;
+    }
 
     // 将文件内容写入到压缩文件中
     while (!feof($file)) {
@@ -637,6 +683,11 @@ function compressXmlFile($xmlFilePath) {
     // 关闭文件
     fclose($file);
     gzclose($gzFile);
+
+    // 原子替换，避免客户端下载到不完整的 gz 文件
+    if (!@rename($tmpGzPath, $gzFilePath)) {
+        @unlink($tmpGzPath);
+    }
 }
 
 // Server酱消息接口
